@@ -150,6 +150,12 @@ MCSamples objects can also be constructed directly from numpy arrays in memory, 
 in the `Plot Gallery <https://getdist.readthedocs.io/en/latest/plot_gallery.html>`_,
 and from, `ArviZ, PyMC and other sampler formats <https://getdist.readthedocs.io/en/latest/arviz_integration.html>`_.
 
+To show a sampled prior behind 2D posterior contours, pass ``prior=prior_samples`` to ``plot_2d``,
+``plots_2d``, ``triangle_plot`` or ``rectangle_plot``. The prior is drawn as nested gray contour
+complements without expanding posterior limits. See
+`prior contour complements <https://getdist.readthedocs.io/en/latest/plots.html#prior-contour-complements>`_
+for examples, styling options and legend behavior.
+
 GetDist script
 ===================
 

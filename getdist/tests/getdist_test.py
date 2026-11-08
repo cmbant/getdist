@@ -1,3 +1,4 @@
+import io
 import os
 import shutil
 import subprocess
@@ -8,9 +9,11 @@ import unittest
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib import rcParams
+from matplotlib.colors import to_rgb
 
 from getdist import IniFile, loadMCSamples, plots
-from getdist.densities import getContourLevels
+from getdist.densities import Density2D, getContourLevels
+from getdist.gaussian_mixtures import GaussianND
 from getdist.mcsamples import MCSamples
 from getdist.parampriors import ParamBounds
 from getdist.styles.planck import style_name as planck
@@ -99,6 +102,201 @@ class GetDistFileTest(unittest.TestCase):
                 os.remove(pyname)
 
         check_run()
+
+
+class GetDistPriorTest(unittest.TestCase):
+    """Check prior complements by rendering analytic densities and plotting sample roots."""
+
+    def tearDown(self):
+        plt.close("all")
+
+    def density(self, function, mask=None):
+        x = np.linspace(-3, 3, 121)
+        xx, yy = np.meshgrid(x, x)
+        return Density2D(x, x, function(xx, yy), mask=None if mask is None else mask(xx, yy))
+
+    def draw_density(self, density, **kwargs):
+        g = plots.get_single_plotter(width_inch=4)
+        g.add_2d_density_contours(
+            density, inverse=True, contour_levels=kwargs.pop("contour_levels", [0.6, 0.2]), **kwargs
+        )
+        ax = g.get_axes()
+        ax.set_facecolor("#80c0ff")
+        ax.set_xlim(-5, 5)
+        ax.set_ylim(-5, 5)
+        return g, ax
+
+    def assert_pixel(self, ax, x, y, color, alpha=1):
+        ax.figure.canvas.draw()
+        pixels = np.asarray(ax.figure.canvas.buffer_rgba())
+        xp, yp = ax.transData.transform((x, y))
+        actual = pixels[pixels.shape[0] - 1 - int(yp), int(xp), :3]
+        expected = 255 * (alpha * np.array(to_rgb(color)) + (1 - alpha) * np.array(ax.get_facecolor()[:3]))
+        np.testing.assert_allclose(actual, expected, atol=1)
+
+    def test_inverse_shading_and_limits(self):
+        density = self.density(lambda x, y: np.exp(-(x**2 + y**2) / 2))
+        original = density.P.copy()
+        g, ax = self.draw_density(density)
+        self.assert_pixel(ax, 0, 0, "#80c0ff")
+        self.assert_pixel(ax, 1.5, 0, "0.92")
+        self.assert_pixel(ax, 2.5, 0, "0.8")
+        self.assert_pixel(ax, 4, 0, "0.8")
+        ax.set_xlim(8, -8)
+        ax.set_ylim(8, -8)
+        g.fig.set_size_inches(5, 4)
+        self.assert_pixel(ax, 7, 0, "0.8")
+        self.assert_pixel(ax, 0, 0, "#80c0ff")
+        np.testing.assert_array_equal(density.P, original)
+        for fmt in ("pdf", "svg"):
+            output = io.BytesIO()
+            g.fig.savefig(output, format=fmt)
+            data = output.getvalue()
+            self.assertGreater(len(data), 1000)
+            if fmt == "svg":
+                self.assertNotIn(b"<image", data)
+
+    def test_inverse_topology(self):
+        examples = [
+            (lambda x, y: np.exp(-((np.hypot(x, y) - 1.4) ** 2) / 0.1), None, [(1.4, 0)], [(0, 0)]),
+            (
+                lambda x, y: np.exp(-((x - 1.5) ** 2 + y**2) / 0.1) + np.exp(-((x + 1.5) ** 2 + y**2) / 0.1),
+                None,
+                [(1.5, 0), (-1.5, 0)],
+                [(0, 0)],
+            ),
+            (
+                lambda x, y: np.exp(-(x**2 + y**2) / 2),
+                lambda x, y: (abs(x) < 0.25) & (abs(y) < 0.25),
+                [(0, 0.5)],
+                [(0, 0)],
+            ),
+        ]
+        for function, mask, clear, shaded in examples:
+            with self.subTest(function=function):
+                _, ax = self.draw_density(self.density(function, mask))
+                for x, y in clear:
+                    self.assert_pixel(ax, x, y, "#80c0ff")
+                for x, y in shaded:
+                    self.assert_pixel(ax, x, y, "0.8")
+
+    def test_inverse_flat_density(self):
+        density = self.density(lambda x, y: np.ones_like(x))
+        _, ax = self.draw_density(density, contour_levels=None)
+        self.assert_pixel(ax, 0, 0, "#80c0ff")
+        self.assert_pixel(ax, 2.8, 0, "#80c0ff")
+        self.assert_pixel(ax, 4, 0, "0.8")
+
+    def test_inverse_colors_and_levels(self):
+        _, ax = self.draw_density(
+            self.density(lambda x, y: np.exp(-(x**2 + y**2) / 2)),
+            contour_levels=[0.8, 0.5, 0.2],
+            cols=["0.5", "0.7", "0.9"],
+            alpha=0.5,
+        )
+        self.assert_pixel(ax, 0, 0, "#80c0ff")
+        self.assert_pixel(ax, 1, 0, "0.9", alpha=0.5)
+        self.assert_pixel(ax, 1.5, 0, "0.7", alpha=0.5)
+        self.assert_pixel(ax, 2.5, 0, "0.5", alpha=0.5)
+
+    def mixtures(self):
+        names = ["x", "y", "z"]
+        posterior = GaussianND([0, 0, 0], np.diag([1, 1.5, 2]), names=names, label="Posterior")
+        other = GaussianND([0.5, 0.2, -0.2], np.eye(3), names=names, label="Other")
+        prior = GaussianND([0, 0, 0], np.eye(3) * 20, names=names)
+        return posterior, other, prior
+
+    def test_prior_preserves_posterior(self):
+        posterior, other, prior = self.mixtures()
+        args = {"colors": ["red", "blue"], "ls": ["--", ":"]}
+        baseline = plots.get_single_plotter()
+        expected_bounds = baseline.plot_2d([posterior, other], "x", "y", **args)
+        expected_limits = baseline.get_axes().axis()
+        expected_data = baseline.get_axes().dataLim.get_points().copy()
+        g = plots.get_single_plotter()
+        prior_args = {"color": "0.7", "alpha": 0.4}
+        bounds = g.plot_2d([posterior, other], "x", "y", prior=prior, prior_args=prior_args, **args)
+        self.assertEqual(bounds, expected_bounds)
+        np.testing.assert_allclose(g.get_axes().axis(), expected_limits)
+        np.testing.assert_allclose(g.get_axes().dataLim.get_points(), expected_data)
+        self.assertEqual(prior_args, {"color": "0.7", "alpha": 0.4})
+        self.assertEqual([p.get_color() for p in g.contours_added], ["red", "blue"])
+        self.assertEqual([p.get_linestyle() for p in g.contours_added], ["--", ":"])
+        self.assertEqual([t.get_text() for t in g.legend.get_texts()], ["Posterior", "Other", "Prior"])
+        g.fig.canvas.draw()
+        self.assertTrue(g.fig.bbox.contains(*g.legend.get_window_extent().get_points()[0]))
+        self.assertTrue(g.fig.bbox.contains(*g.legend.get_window_extent().get_points()[1]))
+        g.add_legend(["A", "B"], label_order=-1)
+        self.assertEqual([t.get_text() for t in g.legend.get_texts()], ["B", "A", "Prior"])
+        g.new_plot()
+        g.plot_2d(posterior, "x", "y", prior=prior, prior_label=None, lims=[-2, 3, -1, 4])
+        np.testing.assert_allclose(g.get_axes().axis(), [-2, 3, -1, 4])
+        self.assertEqual(len(g.fig.legends), 0)
+        g.new_plot()
+        g.settings.line_labels = False
+        g.plot_2d(posterior, "x", "y", prior=prior)
+        self.assertEqual(len(g.fig.legends), 0)
+
+    def test_prior_grids(self):
+        posterior, other, prior = self.mixtures()
+        calls = [
+            lambda g, **kw: g.plots_2d(posterior, param_pairs=[["x", "y"], ["x", "z"]], **kw),
+            lambda g, **kw: g.triangle_plot(posterior, ["x", "y", "z"], **kw),
+            lambda g, **kw: g.triangle_plot(posterior, ["x", "y", "z"], upper_roots=[other], **kw),
+            lambda g, **kw: g.rectangle_plot(["x", "y"], ["z"], roots=posterior, **kw),
+        ]
+        for call in calls:
+            with self.subTest(call=call):
+                baseline = plots.get_subplot_plotter()
+                call(baseline, filled=True)
+                limits = [ax.axis() for ax in baseline.fig.axes]
+                lines = [len(ax.lines) for ax in baseline.fig.axes]
+                g = plots.get_subplot_plotter()
+                call(g, filled=True, prior=prior, prior_label="Input prior")
+                np.testing.assert_allclose([ax.axis() for ax in g.fig.axes], limits)
+                self.assertEqual([len(ax.lines) for ax in g.fig.axes], lines)
+                self.assertEqual([t.get_text() for t in g.legend.get_texts()].count("Input prior"), 1)
+                self.assertEqual(len(g.fig.legends), 1)
+                g.fig.canvas.draw()
+
+    def test_prior_only(self):
+        _, _, prior = self.mixtures()
+        calls = [
+            lambda g: g.plot_2d([], "x", "y", prior=prior),
+            lambda g: g.plots_2d(None, param_pairs=[["x", "y"], ["x", "z"]], prior=prior),
+            lambda g: g.triangle_plot([], ["x", "y", "z"], prior=prior),
+            lambda g: g.rectangle_plot(["x", "y"], ["z"], prior=prior),
+        ]
+        for call in calls:
+            with self.subTest(call=call):
+                g = plots.get_subplot_plotter()
+                call(g)
+                self.assertEqual([t.get_text() for t in g.legend.get_texts()], ["Prior"])
+                self.assertTrue(all(not ax.lines for ax in g.fig.axes))
+                g.fig.canvas.draw()
+
+    def test_prior_chain_roots(self):
+        random = np.random.default_rng(23)
+        prior = MCSamples(
+            samples=random.uniform(-4, 4, (2000, 2)),
+            weights=random.uniform(0.5, 2, 2000),
+            names=["x", "y"],
+            ranges={"x": [-4, 4], "y": [-4, 4]},
+        )
+        posterior = GaussianND([0, 0], np.eye(2), names=["x", "y"], label="Posterior")
+        with tempfile.TemporaryDirectory() as directory:
+            prior.saveAsText(os.path.join(directory, "prior"))
+            for root in (prior, "prior"):
+                g = plots.get_single_plotter(chain_dir=directory)
+                g.plot_2d(posterior, "x", "y", prior=root)
+                self.assertEqual([t.get_text() for t in g.legend.get_texts()], ["Posterior", "Prior"])
+                g.fig.canvas.draw()
+
+    def test_prior_rejects_scatter_triangle(self):
+        posterior, _, prior = self.mixtures()
+        g = plots.get_subplot_plotter()
+        with self.assertRaisesRegex(plots.GetDistPlotError, "plot_3d_with_param"):
+            g.triangle_plot(posterior, ["x", "y"], plot_3d_with_param="z", prior=prior)
 
 
 class GetDistTest(unittest.TestCase):

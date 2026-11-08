@@ -24,6 +24,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib import cm, rcParams
 from matplotlib.font_manager import font_scalings
+from matplotlib.path import Path
 from matplotlib.ticker import ScalarFormatter
 
 import getdist
@@ -53,6 +54,22 @@ class GetDistPlotError(Exception):
     """
     An exception that is raised when there is an error plotting
     """
+
+
+class _InverseContourPatch(matplotlib.patches.PathPatch):
+    """Fill the current axes rectangle outside a compound contour interior."""
+
+    def get_path(self):
+        if self.axes is None:
+            return self._path
+        xmin, xmax = sorted(self.axes.get_xlim())
+        ymin, ymax = sorted(self.axes.get_ylim())
+        # Filled contour interiors wind counterclockwise; the frame must wind clockwise.
+        frame = Path(
+            [(xmin, ymin), (xmin, ymax), (xmax, ymax), (xmax, ymin), (xmin, ymin)],
+            [Path.MOVETO, Path.LINETO, Path.LINETO, Path.LINETO, Path.CLOSEPOLY],
+        )
+        return Path.make_compound_path(frame, self._path)
 
 
 class GetDistPlotSettings(_BaseObject):
@@ -768,6 +785,7 @@ class GetDistPlotter(_BaseObject):
             close_existing = self.auto_close
         self.extra_artists = []
         self.contours_added = []
+        self._prior_legend = None
         self.lines_added = {}
         self.param_name_sets = {}
         self.param_bounds_sets = {}
@@ -1060,6 +1078,51 @@ class GetDistPlotter(_BaseObject):
         except:
             return False
 
+    def _add_2d_inverse_contours(self, ax, density, contour_levels, cols, alpha, **kwargs):
+        """Draw low-density bands and a limit-aware complement of their combined interior."""
+        levels = np.unique(np.asarray(contour_levels, dtype=float))
+        if not len(levels) or not np.all(np.isfinite(levels)):
+            raise GetDistPlotError("Inverse contours require at least one finite contour level")
+        # Include plateaus equal to a threshold in the higher-density region.
+        levels = np.nextafter(levels, -np.inf)
+        if cols is None:
+            color = kwargs.pop("color", None)
+            if color is None:
+                color = "0.8"
+            if self._is_color_like(color):
+                cols = self._get_paler_colors(color, len(levels))[::-1]
+            else:
+                cols = color
+        if not len(cols):
+            raise GetDistPlotError("Inverse contours require at least one color")
+        cols = [cols[i % len(cols)] for i in range(len(levels))]
+        kwargs = {k: v for k, v in kwargs.items() if k not in ("color", "ls", "lw", "filled")}
+        kwargs.setdefault("zorder", 0.5)
+        z = density.P if density.mask is None else np.ma.masked_where(density.mask, density.P)
+        cs = ax.contourf(
+            density.x,
+            density.y,
+            z,
+            np.append(levels, max(density.P.max(), levels[-1]) + 1),
+            colors=[matplotlib.colors.to_rgba(color, alpha) for color in cols[1:]] + [(0, 0, 0, 0)],
+            **kwargs,
+        )
+        paths = []
+        kinds = cs.allkinds
+        for i, polygons in enumerate(cs.allsegs):
+            for j, vertices in enumerate(polygons):
+                paths.append(Path(vertices, None if kinds is None else kinds[i][j], closed=True))
+        # Shared band boundaries cancel, leaving the entire outer credible region and its holes.
+        patch = _InverseContourPatch(
+            Path.make_compound_path(*paths),
+            facecolor=cols[0],
+            edgecolor="none",
+            alpha=alpha,
+            zorder=kwargs["zorder"],
+        )
+        ax.add_artist(patch)
+        return patch
+
     def add_2d_contours(
         self,
         root,
@@ -1075,6 +1138,7 @@ class GetDistPlotter(_BaseObject):
         alpha=None,
         ax=None,
         mask_function: Callable | None = None,
+        inverse=False,
         **kwargs,
     ):
         """
@@ -1099,6 +1163,9 @@ class GetDistPlotter(_BaseObject):
                 which sets mask to zero for values of parameter name that are excluded by prior.
                 This is used to correctly estimate densities near the boundary.
                 See the example in the plot gallery.
+        :param inverse: fill the complement of the contours, with darker outer bands and a transparent
+                        innermost region. Implies filled contours; defaults to gray, alpha 1 and zorder 0.5.
+                        Explicit cols are ordered from the lowest-density exterior inward.
         :param kwargs: optional keyword arguments:
 
                - **filled**: True to make filled contours
@@ -1131,7 +1198,7 @@ class GetDistPlotter(_BaseObject):
                     self.contours_added.append(None)
                 return None
         if alpha is None:
-            alpha = self._get_alpha_2d(plotno, **kwargs)
+            alpha = 1 if inverse else self._get_alpha_2d(plotno, **kwargs)
         if contour_levels is None:
             if not hasattr(density, "contours"):
                 contours = self.sample_analyser.ini.ndarray("contours")
@@ -1152,7 +1219,13 @@ class GetDistPlotter(_BaseObject):
             return {k: v for k, v in _args.items() if k not in ("color", "ls", "lw")}
 
         z = density.P if density.mask is None else np.ma.masked_where(density.mask, density.P)
-        if kwargs.get("filled"):
+        if inverse:
+            patch = self._add_2d_inverse_contours(ax, density, contour_levels, cols, alpha, **kwargs)
+            if proxy_ix >= 0:
+                self.contours_added[proxy_ix] = matplotlib.patches.Rectangle(
+                    (0, 0), 1, 1, facecolor=patch.get_facecolor()
+                )
+        elif kwargs.get("filled"):
             if cols is None:
                 color = kwargs.get("color")
                 if color is None:
@@ -1785,6 +1858,30 @@ class GetDistPlotter(_BaseObject):
         elif not _no_finish and len(self.fig.axes) == 1:
             self.finish_plot()
 
+    def _add_2d_prior(self, prior, param_pair, ax, prior_args, prior_label, mask_function=None):
+        """Add a prior overlay without changing posterior limits or legend indices."""
+        args = dict(prior_args or {})
+        args.update(inverse=True, add_legend_proxy=True)
+        if mask_function is not None:
+            args.setdefault("mask_function", mask_function)
+        data_lim = ax.dataLim.frozen()
+        view_lim = ax.viewLim.frozen()
+        autoscale_x, autoscale_y = ax.get_autoscalex_on(), ax.get_autoscaley_on()
+        ignore_limits = ax.ignore_existing_data_limits
+        proxy_count = len(self.contours_added)
+        try:
+            bounds = self.add_2d_contours(prior, param_pair=param_pair, ax=ax, **args)
+            proxy = self.contours_added[-1]
+        finally:
+            del self.contours_added[proxy_count:]
+            ax.dataLim.set_points(data_lim.get_points())
+            ax.ignore_existing_data_limits = ignore_limits
+            ax.set_xlim(view_lim.intervalx, auto=autoscale_x, emit=False)
+            ax.set_ylim(view_lim.intervaly, auto=autoscale_y, emit=False)
+        if proxy is not None and prior_label is not None and self._prior_legend is None:
+            self._prior_legend = (proxy, prior_label)
+        return bounds
+
     def plot_2d(
         self,
         roots,
@@ -1797,6 +1894,9 @@ class GetDistPlotter(_BaseObject):
         proxy_root_exclude=(),
         ax=None,
         mask_function: Callable | None = None,
+        prior=None,
+        prior_args=None,
+        prior_label="Prior",
         **kwargs,
     ):
         """
@@ -1829,6 +1929,13 @@ class GetDistPlotter(_BaseObject):
                 Useful for implementing non-rectangular prior boundaries not aligned with parameter axes,
                 - see the example in the plot gallery.
                 Note it should not include simple axis-aligned range priors that are accounted for automatically.
+        :param prior: optional single sample root, :class:`~.mcsamples.MCSamples` or Gaussian mixture to plot
+                      as nested gray contour complements behind the posterior. Does not expand posterior limits.
+                      With no posterior roots, parameters and limits are taken from the prior.
+        :param prior_args: optional dictionary of styling and density arguments for
+                           :func:`~GetDistPlotter.add_2d_contours`, including color, cols, alpha and contour_levels.
+                           Inverse filling is always enabled; mask_function defaults to the posterior mask.
+        :param prior_label: prior legend label (default ``"Prior"``), or None to omit the prior legend entry.
         :param kwargs: additional optional arguments:
 
                 * **filled**: True for filled contours
@@ -1850,16 +1957,16 @@ class GetDistPlotter(_BaseObject):
             g.plot_2d([samples1,samples2], 'x1', 'x2', filled=True);
 
         """
-        roots = makeList(roots)
+        roots = [] if roots is None else makeList(roots)
         if isinstance(param1, (list, tuple)):
             param_pair = param1
             param1 = None
         _no_finish = kwargs.pop("_no_finish", False)
-        param_pair = self.get_param_array(roots, param_pair or [param1, param2])
+        param_pair = self.get_param_array(roots or prior, param_pair or [param1, param2])
         ax = self.get_axes(ax, pars=param_pair)
         if self.settings.progress:
             print("plotting: ", [param.name for param in param_pair])
-        if shaded is not False and not kwargs.get("filled"):
+        if roots and shaded is not False and not kwargs.get("filled"):
             self.add_2d_shading(roots[0 if shaded is True else shaded], *param_pair, ax=ax)
         xbounds, ybounds = None, None
         contour_args = self._make_contour_args(len(roots), **kwargs)
@@ -1876,15 +1983,23 @@ class GetDistPlotter(_BaseObject):
                 **contour_args[i],
             )
             xbounds, ybounds = self._update_limits(res, xbounds, ybounds)
+        if prior is not None:
+            prior_bounds = self._add_2d_prior(prior, param_pair, ax, prior_args, prior_label, mask_function)
+            if not roots and prior_bounds is not None:
+                xbounds, ybounds = prior_bounds
         if xbounds is not None and "lims" not in kwargs:
-            lim1 = self._check_param_ranges(roots[0], param_pair[0].name, xbounds[0], xbounds[1])
-            lim2 = self._check_param_ranges(roots[0], param_pair[1].name, ybounds[0], ybounds[1])
+            range_root = roots[0] if roots else prior
+            lim1 = self._check_param_ranges(range_root, param_pair[0].name, xbounds[0], xbounds[1])
+            lim2 = self._check_param_ranges(range_root, param_pair[1].name, ybounds[0], ybounds[1])
             kwargs["lims"] = [lim1[0], lim1[1], lim2[0], lim2[1]]
         self.set_axes(param_pair, ax=ax, **kwargs)
         if xbounds is None:
             return
         if not _no_finish and len(self.fig.axes) == 1:
-            self.finish_plot()
+            self.finish_plot(
+                self._default_legend_labels(None, roots) if prior is not None else None,
+                no_extra_legend_space=prior is not None,
+            )
         return xbounds, ybounds
 
     def default_col_row(self, nplot=1, nx=None, ny=None):
@@ -2142,6 +2257,10 @@ class GetDistPlotter(_BaseObject):
                 label_order = list(reversed(range(len(lines))))
             lines = [lines[i] for i in label_order]
             legend_labels = [legend_labels[i] for i in label_order]
+        if self._prior_legend is not None:
+            proxy, label = self._prior_legend
+            lines = list(lines[: len(legend_labels)]) + [proxy]
+            legend_labels = list(legend_labels) + [label]
         if figure:
             if figure_legend_outside and args.get("bbox_to_anchor") is None:
                 # this should put directly on top/below of figure
@@ -2239,7 +2358,9 @@ class GetDistPlotter(_BaseObject):
         :param no_tight: don't use :func:`~matplotlib:matplotlib.pyplot.tight_layout` to adjust subplot positions
         :param legend_args: optional parameters for the legend
         """
-        has_legend = self.settings.line_labels and legend_labels is not None and len(legend_labels) > 0
+        has_legend = self.settings.line_labels and (
+            (legend_labels is not None and len(legend_labels) > 0) or self._prior_legend is not None
+        )
 
         if self.settings.tight_layout and not self.settings.constrained_layout and not no_tight:
             self._tight_layout()
@@ -2247,7 +2368,7 @@ class GetDistPlotter(_BaseObject):
         if has_legend:
             self.extra_artists = [
                 self.add_legend(
-                    legend_labels,
+                    legend_labels if legend_labels is not None else [],
                     legend_loc or self.settings.figure_legend_loc,
                     line_offset,
                     legend_ncol,
@@ -2289,7 +2410,7 @@ class GetDistPlotter(_BaseObject):
         :return: A list of labels
         """
         if legend_labels is None:
-            if len(roots) < 2:
+            if len(roots) < 2 and self._prior_legend is None:
                 return []
             return [self._root_display_name(root, i) for i, root in enumerate(roots) if root is not None]
         else:
@@ -2413,6 +2534,9 @@ class GetDistPlotter(_BaseObject):
         label_order=None,
         filled=False,
         shaded=False,
+        prior=None,
+        prior_args=None,
+        prior_label="Prior",
         **kwargs,
     ):
         """
@@ -2430,6 +2554,9 @@ class GetDistPlotter(_BaseObject):
                             specific order of line indices
         :param filled: True to plot filled contours
         :param shaded: True to shade by the density for the first root plotted (unless specified otherwise)
+        :param prior: optional prior samples to draw in every panel; see :func:`~GetDistPlotter.plot_2d`.
+        :param prior_args: optional prior contour arguments; see :func:`~GetDistPlotter.plot_2d`.
+        :param prior_label: prior legend label, or None to omit it.
         :param kwargs: optional keyword arguments for :func:`~GetDistPlotter.plot_2d`
         :return: The plot_col, plot_row subplot dimensions of the new figure
 
@@ -2444,14 +2571,15 @@ class GetDistPlotter(_BaseObject):
                                     nx=2, legend_ncol=2, colors=['blue', 'red'])
         """
         pairs = []
-        roots = makeList(roots)
+        roots = [] if roots is None else makeList(roots)
+        param_roots = roots or prior
         if isinstance(param1, (list, tuple)) and len(param1) == 2:
             params2 = [param1[1]]
             param1 = param1[0]
         if param_pairs is None:
             if param1 is not None:
-                param1 = self._check_param(roots, param1)
-                params2 = self.get_param_array(roots, params2)
+                param1 = self._check_param(param_roots, param1)
+                params2 = self.get_param_array(param_roots, params2)
                 for param in params2:
                     if param.name != param1.name:
                         pairs.append((param1, param))
@@ -2459,7 +2587,7 @@ class GetDistPlotter(_BaseObject):
                 raise GetDistPlotError("No parameter or parameter pairs for 2D plot")
         else:
             for pair in param_pairs:
-                pairs.append((self._check_param(roots, pair[0]), self._check_param(roots, pair[1])))
+                pairs.append((self._check_param(param_roots, pair[0]), self._check_param(param_roots, pair[1])))
         if filled and shaded:
             raise GetDistPlotError("Plots cannot be both filled and shaded")
         plot_col, plot_row = self.make_figure(len(pairs), nx=nx)
@@ -2474,6 +2602,9 @@ class GetDistPlotter(_BaseObject):
                 add_legend_proxy=i == 0,
                 ax=ax,
                 _no_finish=True,
+                prior=prior,
+                prior_args=prior_args,
+                prior_label=prior_label,
                 **kwargs,
             )
 
@@ -2634,6 +2765,9 @@ class GetDistPlotter(_BaseObject):
         markers=None,
         marker_args=empty_dict,
         param_limits=empty_dict,
+        prior=None,
+        prior_args=None,
+        prior_label="Prior",
         **kwargs,
     ):
         """
@@ -2675,6 +2809,10 @@ class GetDistPlotter(_BaseObject):
         :param marker_args: dictionary of optional arguments for adding markers (passed to axvline and/or axhline),
                             or list of dictionaries when multiple marker values are given for each parameter.
         :param param_limits: a dictionary holding a mapping from parameter names to axis limits for that parameter
+        :param prior: optional prior samples to shade in the lower and upper 2D panels, without adding diagonal
+                      curves or expanding posterior limits. See :func:`~GetDistPlotter.plot_2d`.
+        :param prior_args: optional prior contour arguments; see :func:`~GetDistPlotter.plot_2d`.
+        :param prior_label: prior legend label, or None to omit it.
         :param kwargs: optional keyword arguments for :func:`~GetDistPlotter.plot_2d`
                        or :func:`~GetDistPlotter.plot_3d` (lower triangle only)
 
@@ -2695,8 +2833,10 @@ class GetDistPlotter(_BaseObject):
             g.triangle_plot([samples1, samples2], ['x0','x1','x2'], plot_3d_with_param='x3')
 
         """
-        roots = makeList(roots)
-        params = self.get_param_array(roots, params)
+        roots = [] if roots is None else makeList(roots)
+        params = self.get_param_array(roots or prior, params)
+        if prior is not None and plot_3d_with_param is not None:
+            raise GetDistPlotError("Prior contour overlays are not supported with plot_3d_with_param")
         plot_col = len(params)
         if plot_3d_with_param is not None:
             col_param = self._check_param(roots[0], plot_3d_with_param)
@@ -2796,24 +2936,44 @@ class GetDistPlotter(_BaseObject):
             ax = self._subplot(i, i, pars=(param,), sharex=self.subplots[bottom, i] if i != bottom else None)
             marker = self._get_marker(markers, i, param.name)
             self._inner_ticks(ax, False)
-            xlim = self.plot_1d(
-                roots1d,
-                param,
-                marker=marker,
-                do_xlabel=i == plot_col - 1,
-                no_label_no_numbers=self.settings.no_triangle_axis_labels,
-                title_limit=title_limit,
-                label_right=True,
-                no_zero=True,
-                no_ylabel=True,
-                no_ytick=True,
-                line_args=line_args,
-                lims=param_limits.get(param.name),
-                ax=ax,
-                _ret_range=True,
-                marker_args=marker_args,
-                **diag1d_kwargs,
-            )
+            if roots1d:
+                xlim = self.plot_1d(
+                    roots1d,
+                    param,
+                    marker=marker,
+                    do_xlabel=i == plot_col - 1,
+                    no_label_no_numbers=self.settings.no_triangle_axis_labels,
+                    title_limit=title_limit,
+                    label_right=True,
+                    no_zero=True,
+                    no_ylabel=True,
+                    no_ytick=True,
+                    line_args=line_args,
+                    lims=param_limits.get(param.name),
+                    ax=ax,
+                    _ret_range=True,
+                    marker_args=marker_args,
+                    **diag1d_kwargs,
+                )
+            else:
+                density = (
+                    prior.density1D(param.name)
+                    if isinstance(prior, MixtureND)
+                    else self.sample_analyser.get_density(prior, param)
+                )
+                xlim = param_limits.get(param.name)
+                if xlim is None:
+                    xlim = self._check_param_ranges(prior, param.name, *density.bounds())
+                self.set_axes(
+                    [param],
+                    ax=ax,
+                    lims=[*xlim, 0, 1.099],
+                    do_xlabel=i == plot_col - 1,
+                    no_label_no_numbers=self.settings.no_triangle_axis_labels,
+                )
+                ax.yaxis.set_visible(False)
+                if marker is not None:
+                    self._add_marker_list(marker, ax, marker_args)
             lims[i] = xlim
             if i > 0:
                 ax._shared_y_axis = self.subplots[i, 0]
@@ -2874,6 +3034,9 @@ class GetDistPlotter(_BaseObject):
                         add_legend_proxy=i == 0 and i2 == 1,
                         contour_args=contour_args,
                         ax=ax,
+                        prior=prior,
+                        prior_args=prior_args,
+                        prior_label=prior_label,
                         **kwargs,
                     )
                 if marker is not None:
@@ -2925,6 +3088,9 @@ class GetDistPlotter(_BaseObject):
                             ax=ax,
                             proxy_root_exclude=[root for root in upper_roots if root in roots],
                             contour_args=upper_contour_args,
+                            prior=prior,
+                            prior_args=prior_args,
+                            prior_label=prior_label,
                         )
                     if marker is not None:
                         self.add_y_marker(marker, ax=ax, **marker_args)
@@ -3002,6 +3168,9 @@ class GetDistPlotter(_BaseObject):
         legend_labels=None,
         legend_ncol=None,
         label_order=None,
+        prior=None,
+        prior_args=None,
+        prior_label="Prior",
         **kwargs,
     ):
         """
@@ -3034,6 +3203,9 @@ class GetDistPlotter(_BaseObject):
         :param legend_ncol: The number of columns for the legend
         :param label_order: minus one to show legends in reverse order that lines were added, or a list giving specific
                             order of line indices
+        :param prior: optional prior samples to draw in every panel; see :func:`~GetDistPlotter.plot_2d`.
+        :param prior_args: optional prior contour arguments; see :func:`~GetDistPlotter.plot_2d`.
+        :param prior_label: prior legend label, or None to omit it.
         :param kwargs: arguments for :func:`~GetDistPlotter.plot_2d`.
         :return: the 2D list of :class:`~matplotlib:matplotlib.axes.Axes` created
 
@@ -3056,6 +3228,8 @@ class GetDistPlotter(_BaseObject):
             raise GetDistPlotError("rectangle plot: must have one of roots, yroots, plot_roots")
         if roots:
             roots = makeList(roots)
+        elif yroots is None and plot_roots is None and prior is not None:
+            yroots = [[] for _ in yparams]
         limits = {}
         for x, xparam in enumerate(xparams):
             sharex = None
@@ -3082,6 +3256,10 @@ class GetDistPlotter(_BaseObject):
                     do_ylabel=x == 0,
                     add_legend_proxy=x == 0 and y == 0,
                     ax=ax,
+                    _no_finish=True,
+                    prior=prior,
+                    prior_args=prior_args,
+                    prior_label=prior_label,
                     **kwargs,
                 )
                 if xmarker is not None:
