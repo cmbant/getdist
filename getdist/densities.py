@@ -42,17 +42,17 @@ def getContourLevels(inbins, contours=defaultContours, missing_norm=0, half_edge
         abins = inbins
     norm = np.sum(abins)
     targets = (1 - np.array(contours)) * norm - missing_norm
-    bins = abins.reshape(-1)
-    indexes = inbins.reshape(-1).argsort()
-    sortgrid = bins[indexes]
-    cumsum = np.cumsum(sortgrid)
+    heights = inbins.reshape(-1)
+    indexes = heights.argsort()
+    # Edge weights apply only to the cumulative mass.
+    cumsum = np.cumsum(abins.reshape(-1)[indexes])
     ixs = np.searchsorted(cumsum, targets)
     for i, ix in enumerate(ixs):
         if ix == 0:
             raise DensitiesError("Contour level outside plotted ranges")
         h = cumsum[ix] - cumsum[ix - 1]
         d = (cumsum[ix] - targets[i]) / h
-        contour_levels[i] = sortgrid[ix] * (1 - d) + d * sortgrid[ix - 1]
+        contour_levels[i] = heights[indexes[ix]] * (1 - d) + d * heights[indexes[ix - 1]]
     return contour_levels
 
 

@@ -10,6 +10,7 @@ import numpy as np
 from matplotlib import rcParams
 
 from getdist import IniFile, loadMCSamples, plots
+from getdist.densities import getContourLevels
 from getdist.mcsamples import MCSamples
 from getdist.parampriors import ParamBounds
 from getdist.styles.planck import style_name as planck
@@ -140,6 +141,11 @@ class GetDistTest(unittest.TestCase):
         self.assertAlmostEqual(lims[0].lower, -0.78828, 2)
         self.assertAlmostEqual(lims[0].upper, 0.7954, 2)
         self.assertAlmostEqual(lims[1].lower, -1.730, 2)
+
+    def testContourLevelsAtEdges(self):
+        # For f(x, y) = 2x on the unit square, the mass above height h is 1 - h**2 / 4.
+        density = np.tile(np.linspace(0, 2, 1001), (2, 1))
+        self.assertAlmostEqual(getContourLevels(density, [0.5])[0], np.sqrt(2), delta=0.002)
 
     def testDensitySymmetries(self):
         # check flipping samples gives flipped density
