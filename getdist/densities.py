@@ -224,14 +224,14 @@ class Density1D(GridDensity):
             if ix > 0:
                 d = g.cumsum[ix] - g.cumsum[ix - 1]
                 frac = (g.cumsum[ix] - target) / d
-                trial = (1 - frac) * trial + frac * g.sortgrid[ix + 1]
+                trial = (1 - frac) * trial + frac * g.sortgrid[ix - 1]
 
             finespace = self.spacing / g.factor
             lim_bot = g.grid[0] >= trial
             if lim_bot:
                 mn = self.x[0]
             else:
-                i = np.argmax(g.grid > trial)
+                i = np.argmax(g.grid >= trial)
                 d = (g.grid[i] - trial) / (g.grid[i] - g.grid[i - 1])
                 mn = self.x[0] + (i - d) * finespace
 
@@ -239,10 +239,10 @@ class Density1D(GridDensity):
             if lim_top:
                 mx = self.x[-1]
             else:
-                i = g.bign - np.argmax(g.grid[::-1] > trial) - 1
+                i = g.bign - np.argmax(g.grid[::-1] >= trial) - 1
                 d = (g.grid[i] - trial) / (g.grid[i] - g.grid[i + 1])
                 mx = self.x[0] + (i + d) * finespace
-            if parr is not p:
+            if np.ndim(p) == 0:
                 return mn, mx, lim_bot, lim_top
             results.append((mn, mx, lim_bot, lim_top))
         return results
@@ -335,9 +335,7 @@ class DensityND(GridDensity):
         self.setP(P)
 
     def integrate(self, P):
-        ndim = len(P)
-
-        multinorm = np.zeros(ndim + 1)
+        multinorm = np.zeros(P.ndim + 1)
 
         # count inner volume and all boundaries separately
         for ind in np.ndindex(P.shape):
@@ -362,7 +360,7 @@ class DensityND(GridDensity):
 
             norm += multinorm[i] / 2**i
 
-        return norm
+        return norm * self.spacing
 
     def norm_integral(self):
         return self.integrate(self.P)

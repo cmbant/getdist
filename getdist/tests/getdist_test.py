@@ -10,7 +10,7 @@ import numpy as np
 from matplotlib import rcParams
 
 from getdist import IniFile, loadMCSamples, plots
-from getdist.densities import getContourLevels
+from getdist.densities import Density1D, DensityND, getContourLevels
 from getdist.mcsamples import MCSamples
 from getdist.parampriors import ParamBounds
 from getdist.styles.planck import style_name as planck
@@ -229,6 +229,21 @@ class GetDistTest(unittest.TestCase):
         self.assertGreater(d1.norm_integral(), 0)
         # Periodic edges should match for 1D as well
         self.assertTrue(np.allclose(d1.P[0], d1.P[-1], atol=5e-3, rtol=5e-3))
+
+    def testDensityLimitsAndNorm(self):
+        x = np.linspace(-6, 6, 61)
+        gauss = np.exp(-(x**2) / 2) / np.sqrt(2 * np.pi)
+        limits = Density1D(x, gauss).getLimits([0.68, 0.95])
+        np.testing.assert_allclose([lim[:2] for lim in limits], [[-0.99446, 0.99446], [-1.95996, 1.95996]], atol=1e-3)
+        # limits at the level of the maximum: a single peak, and a flat top
+        np.testing.assert_allclose(Density1D(x, gauss).getLimits(0)[:2], [0, 0], atol=1e-3)
+        flat_top = Density1D(np.arange(7.0), np.array([0, 1, 2, 2, 2, 1, 0.0]))
+        np.testing.assert_allclose(flat_top.getLimits(0.5, accuracy_factor=1)[:2], [2, 4])
+
+        x = x[::4]
+        gauss = gauss[::4]
+        densityND = DensityND([x, x, x], np.einsum("i,j,k->ijk", gauss, gauss, gauss))
+        self.assertAlmostEqual(densityND.norm_integral(), 1, 4)
 
     def testLoads(self):
         # test initiating from multiple chain arrays
