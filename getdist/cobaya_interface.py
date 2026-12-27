@@ -82,7 +82,7 @@ def MCSamplesFromCobaya(info, collections, name_tag=None, ignore_rows=0, ini=Non
     # Check consistency with info
     info_params = get_info_params(info)
     # if skip burn in *has already been done*
-    skip = info.get(_post, {}).get("skip", 0)
+    skip = (info.get(_post) or {}).get("skip", 0)
     if ignore_rows != 0 and skip != 0:
         logging.warning(
             "You are asking for rows to be ignored (%r), but some (%r) were already ignored in the original chain.",
@@ -267,7 +267,7 @@ def get_sampler_temperature(filename_or_info):
     if _sampler not in info:
         return None
     # post-processed chains have always already been cooled
-    if _post in info:
+    if info.get(_post) is not None:
         return 1
     return (info[_sampler][get_sampler_key(info)] or {}).get("temperature")
 

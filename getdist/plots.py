@@ -779,7 +779,7 @@ class GetDistPlotter(_BaseObject):
         self.extra_artists = []
         self.contours_added = []
         self.lines_added = {}
-        self._first_contour_plotno = 0
+        self._contour_plotnos = []
         self.param_name_sets = {}
         self.param_bounds_sets = {}
         if close_existing and self.fig:
@@ -1069,8 +1069,8 @@ class GetDistPlotter(_BaseObject):
 
     def _add_contour_proxy(self, plotno):
         # add empty entry to contours_added, returning its index
-        if not self.contours_added:
-            self._first_contour_plotno = plotno
+        del self._contour_plotnos[len(self.contours_added) :]
+        self._contour_plotnos.append(plotno)
         self.contours_added.append(None)
         return len(self.contours_added) - 1
 
@@ -1164,10 +1164,16 @@ class GetDistPlotter(_BaseObject):
 
         if add_legend_proxy:
             proxy_ix = self._add_contour_proxy(plotno)
-        elif None in self.contours_added and self.contours_added.index(None) == plotno:
-            proxy_ix = plotno
         else:
-            proxy_ix = -1
+            # use for legend if there was no contour to add for the same plot index before
+            proxy_ix = next(
+                (
+                    i
+                    for i, (index, contour) in enumerate(zip(self._contour_plotnos, self.contours_added))
+                    if index == plotno and contour is None
+                ),
+                -1,
+            )
 
         def clean_args(_args):
             return {k: v for k, v in _args.items() if k not in ("color", "ls", "lw")}
@@ -1987,46 +1993,44 @@ class GetDistPlotter(_BaseObject):
         root, roots = (roots[0], roots) if isinstance(roots, (list, tuple)) else (roots, [roots])
         names = self._param_names_of(root)
 
-        if params is None or len(params) == 0:
+        if params is None:
             return names.names
+        params = [params] if isinstance(params, str) and params else list(params)
+        if not params:
+            return names.names
+        params = self._expand_globs(roots, params, renames)
+        is_param_info = [isinstance(param, ParamInfo) for param in params]
         # Fail only for parameters for which a string was passed
-        if isinstance(params, str) and not ("*" in params or "?" in params):
-            return names.parsWithNames(params, error=True, renames=renames)
+        error = [not a for a in is_param_info]
+        # Add renames of given ParamInfo's to the renames dict
+        renames_from_param_info = {
+            param.name: getattr(param, "renames", []) for i, param in enumerate(params) if is_param_info[i]
+        }
+        if renames:
+            renames = mergeRenames(renames, renames_from_param_info)
         else:
-            params = self._expand_globs(roots, [params] if isinstance(params, str) else list(params), renames)
-            is_param_info = [isinstance(param, ParamInfo) for param in params]
-            error = [not a for a in is_param_info]
-            # Add renames of given ParamInfo's to the renames dict
-            renames_from_param_info = {
-                param.name: getattr(param, "renames", []) for i, param in enumerate(params) if is_param_info[i]
-            }
-            if renames:
-                renames = mergeRenames(renames, renames_from_param_info)
-            else:
-                renames = renames_from_param_info
-            params_names = [getattr(param, "name", param) for param in params]
-            old = [(old if isinstance(old, ParamInfo) else ParamInfo(old)) for old in params]
+            renames = renames_from_param_info
+        params_names = [getattr(param, "name", param) for param in params]
+        old = [(old if isinstance(old, ParamInfo) else ParamInfo(old)) for old in params]
 
-            if len(roots) == 1:
-                return [
-                    new or old for new, old in zip(names.parsWithNames(params_names, error=error, renames=renames), old)
-                ]
-            # check if requesting parameter that is not in the first root
-            has_names = [
-                i for i, param_name in enumerate(params_names) if names.parWithName(param_name, renames=renames)
+        if len(roots) == 1:
+            return [
+                new or old for new, old in zip(names.parsWithNames(params_names, error=error, renames=renames), old)
             ]
-            not_names = [i for i in range(len(params)) if i not in has_names]
-            if not not_names:
-                return names.parsWithNames(params_names, renames=renames)
+        # check if requesting parameter that is not in the first root
+        has_names = [i for i, param_name in enumerate(params_names) if names.parWithName(param_name, renames=renames)]
+        not_names = [i for i in range(len(params)) if i not in has_names]
+        if not not_names:
+            return names.parsWithNames(params_names, renames=renames)
 
-            first_params = names.parsWithNames([params_names[i] for i in has_names], renames=renames)
-            extra_params = self.get_param_array(roots[1:], [params[i] for i in not_names], renames)
-            result = list(params)
-            for i, j in enumerate(has_names):
-                result[j] = first_params[i]
-            for i, j in enumerate(not_names):
-                result[j] = extra_params[i]
-            return result
+        first_params = names.parsWithNames([params_names[i] for i in has_names], renames=renames)
+        extra_params = self.get_param_array(roots[1:], [params[i] for i in not_names], renames)
+        result = list(params)
+        for i, j in enumerate(has_names):
+            result[j] = first_params[i]
+        for i, j in enumerate(not_names):
+            result[j] = extra_params[i]
+        return result
 
     def _param_names_of(self, root):
         # get ParamNames for root name, samples, or other density object with parameter names
@@ -2191,15 +2195,18 @@ class GetDistPlotter(_BaseObject):
                 lines.append(matplotlib.lines.Line2D([0, 1], [0, 1], **args))
         else:
             lines = self.contours_added
+            # plot index of each contour, or just the order if reused by separate plots on the same axes
+            plotnos = self._contour_plotnos[: len(lines)]
+            if plotnos != sorted(set(plotnos)):
+                plotnos = list(range(len(lines)))
             for i, contour in enumerate(lines):
                 if contour is None:
                     # for things that only appear in 1D plots
-                    args = self.lines_added.get(i)
+                    args = self.lines_added.get(plotnos[i])
                     if args:
                         args.pop("filled", None)
                         lines[i] = matplotlib.lines.Line2D([0, 1], [0, 1], **args)
-            # contours may themselves have been added with an offset
-            lines = lines[max(0, line_offset - self._first_contour_plotno) :]
+            lines = lines[sum(plotno < line_offset for plotno in plotnos) :]
 
         args = kwargs.copy()
         args["ncol"] = legend_ncol
@@ -2260,6 +2267,8 @@ class GetDistPlotter(_BaseObject):
                 rect.set_edgecolor(rect.get_facecolor())
         if colored_text:
             for h, text in zip(self.legend.legend_handles, self.legend.get_texts()):
+                if h is None:
+                    continue
                 h.set_visible(False)
                 if isinstance(h, matplotlib.lines.Line2D):
                     c = h.get_color()

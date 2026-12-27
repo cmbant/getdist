@@ -6,7 +6,7 @@ import numpy as np
 
 from getdist import IniFile, chains, loadMCSamples
 from getdist.chains import WeightedSamples, chainFiles, findChainFileRoot
-from getdist.cobaya_interface import get_burn_removed, get_info_params, get_sampler_type
+from getdist.cobaya_interface import get_burn_removed, get_info_params, get_sampler_temperature, get_sampler_type
 from getdist.convolve import convolve1D_periodic, convolve2D, convolveGaussianDCT
 from getdist.covmat import CovMat
 from getdist.densities import getContourLevels
@@ -94,6 +94,14 @@ class SamplesTest(unittest.TestCase):
         samples = MCSamples(samples=[fixed[:500], fixed[500:]], names=self.names)
         with np.errstate(all="raise"):
             self.assertIn("---", samples.getConvergeTests())
+        # same value in all chains, with statistics not updated after filtering
+        repeated = self.x.copy()
+        repeated[:, 2] = np.where(np.arange(1000) % 5, 0.5, 2)
+        samples = MCSamples(samples=[repeated[:500], repeated[500:]], names=self.names)
+        samples.filter(samples.samples[:, 2] == 0.5)
+        mean_var = samples.getConvergeTests(what=["MeanVar"])
+        self.assertIn("nan", mean_var)
+        self.assertNotIn("inf", mean_var)
 
     def test_statistics(self):
         samples = MCSamples(samples=self.x, weights=np.arange(1.0, 1001), names=self.names)
@@ -273,6 +281,13 @@ class NumericsTest(unittest.TestCase):
 
 
 class InterfaceTest(unittest.TestCase):
+    def test_bool_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fname = os.path.join(tmp, "test.ini")
+            IniFile({"flags": [True, False]}).saveFile(fname)
+            self.assertEqual(IniFile(fname).bool_list("flags"), [True, False])
+        self.assertEqual(IniFile().bool_list("flags"), [])
+
     def test_yaml_is_safe(self):
         text = "a: !!python/object/apply:os.getpid []\nb: !!python/name:os.getpid\nc: !!python/tuple [1, 1e2]\n"
         self.assertEqual(yaml_load(text), {"a": None, "b": None, "c": (1, 100.0)})
@@ -293,6 +308,9 @@ class InterfaceTest(unittest.TestCase):
         for post in [None, {"add": None, "remove": None}, {"add": {"params": None, "likelihood": None}}]:
             self.assertEqual(get_info_params({**info, "post": post}), expected)
         self.assertEqual(info["params"]["a"]["latex"], "A")
+        info["sampler"] = {"mcmc": {"temperature": 2}}
+        self.assertEqual(get_sampler_temperature(info), 1)
+        self.assertEqual(get_sampler_temperature({**info, "post": None}), 2)
 
     def test_tables(self):
         samples = MCSamples(samples=np.random.default_rng(5).normal(size=(500, 2)), names=["a", "b"])

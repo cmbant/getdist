@@ -922,6 +922,8 @@ class MCSamples(Chains):
         :param feedback: If set to True, Prints the output as well as returning it.
         :return: text giving the output of the tests
         """
+        if self.needs_update:
+            self.updateBaseStatistics()
         lines = ""
         nparam = self.n
 
@@ -979,7 +981,10 @@ class MCSamples(Chains):
                     in_chain_var[j] += np.dot(chain.weights, chain.diffs[j] ** 2)
 
                 in_chain_var[j] /= self.norm
-                ratio = between_chain_var[j] / in_chain_var[j] if in_chain_var[j] > 0 else np.inf
+                if in_chain_var[j] > 0:
+                    ratio = between_chain_var[j] / in_chain_var[j]
+                else:
+                    ratio = np.inf if between_chain_var[j] > 0 else np.nan
                 lines += parNames[j] + f"{math.sqrt(ratio):10.4f}  {self.parLabel(j)}\n"
             lines += "\n"
 

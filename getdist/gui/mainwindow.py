@@ -1066,7 +1066,7 @@ class MainWindow(QMainWindow):
             if self.custom_plot_settings:
                 for key, value in self.custom_plot_settings.items():
                     if isinstance(value, str):
-                        value = '"' + value + '"'
+                        value = repr(value)
                     script_set = f"g.settings.{key} ="
                     script_line = f"{script_set} {value}"
                     last = None
@@ -1709,7 +1709,7 @@ class MainWindow(QMainWindow):
             if self.custom_plot_settings:
                 for key, value in self.custom_plot_settings.items():
                     if isinstance(value, str):
-                        value = '"' + value + '"'
+                        value = repr(value)
                     script += f"g.settings.{key} = {value}\n"
 
             if len(roots) < 3:

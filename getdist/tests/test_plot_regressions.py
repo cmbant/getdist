@@ -13,6 +13,7 @@ from mpl_toolkits.mplot3d import proj3d
 
 from getdist import plots
 from getdist.mcsamples import MCSamples
+from getdist.paramnames import ParamNamesError
 
 
 class PlotRegressionTest(unittest.TestCase):
@@ -48,6 +49,12 @@ class PlotRegressionTest(unittest.TestCase):
         # any sequence or iterable of names
         for params in [("a1", "a2"), np.array(["a1", "a2"]), {"a1": 0, "a2": 1}.keys(), {"a1": 0, "a2": 1}]:
             self.assertEqual([p.name for p in g.get_param_array(self.s1, params)], ["a1", "a2"])
+        self.assertEqual([p.name for p in g.get_param_array(self.s1, (p for p in ["a1", "a2"]))], ["a1", "a2"])
+        for params in [None, "", [], iter([])]:
+            self.assertEqual([p.name for p in g.get_param_array(self.s1, params)], self.names)
+        self.assertEqual([p.name for p in g.get_param_array(roots, "c1")], ["c1"])
+        with self.assertRaises(ParamNamesError):
+            g.get_param_array(roots, "missing")
         x = self.s1.samples[:, :1]
         roots = [MCSamples(samples=x, names=[a], renames={a: b}) for a, b in [("a", "m"), ("x", "m"), ("y", "x")]]
         self.assertEqual([p.name for p in g.get_param_array(roots, ["y", "*"])], ["y"])
@@ -153,6 +160,20 @@ class PlotRegressionTest(unittest.TestCase):
             legend = g.add_legend(labels, line_offset=1)
             self.assertEqual(matplotlib.colors.to_hex(legend.get_lines()[0].get_color()), "#008000")
         self.assertEqual(len(legend.get_lines()), 2)
+        # root without one of the parameters in the first plot
+        other = MCSamples(samples=self.s1.samples[:, :2], names=["a1", "b1"], label="other")
+        for offset in [0, 1]:
+            g = plots.get_subplot_plotter()
+            pairs = [["a1", "a2"], ["a1", "b1"]]
+            g.plots_2d([self.s1, other], param_pairs=pairs, line_offset=offset, colors=["green", "purple"])
+            colors = [matplotlib.colors.to_hex(line.get_color()) for line in g.legend.get_lines()]
+            self.assertEqual(colors, ["#008000", "#800080"])
+        # gap in the plot indices
+        g = plots.get_single_plotter()
+        g.plot_2d(self.s1, "a1", "a2", colors=["green"])
+        g.plot_2d(self.s2, "a1", "a2", line_offset=2, colors=["purple"])
+        legend = g.add_legend(["B"], line_offset=2)
+        self.assertEqual([matplotlib.colors.to_hex(line.get_color()) for line in legend.get_lines()], ["#800080"])
 
     def test_inputs_and_settings_not_modified(self):
         g = plots.get_single_plotter()
