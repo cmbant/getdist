@@ -99,6 +99,8 @@ class SamplesTest(unittest.TestCase):
         where = self.x[:, 0] > 1
         np.testing.assert_allclose(samples.var([0, 1], where), [samples.var(0, where), samples.var(1, where)])
         self.assertTrue(MCSamples(samples=self.x, settings={"use_effective_samples_2D": True}).use_effective_samples_2D)
+        numeric = MCSamples(samples=self.x, settings={"use_effective_samples_2D": 1})
+        self.assertTrue(numeric.use_effective_samples_2D)
         # a trend is one long correlation, not independent samples
         self.assertLess(WeightedSamples(samples=np.linspace(0, 1, 10000)).getEffectiveSamples(0), 20)
         # but should not over-smooth densities of independent samples that happen to be ordered

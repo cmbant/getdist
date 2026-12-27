@@ -242,8 +242,8 @@ class IniFile:
         """
         if self.isSet(name):
             s = self.params[name]
-            if isinstance(s, bool):
-                return s
+            if not isinstance(s, str):
+                return bool(s)
             if s[0] == "T":
                 return True
             elif s[0] == "F":

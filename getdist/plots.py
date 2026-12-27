@@ -997,7 +997,10 @@ class GetDistPlotter(_BaseObject):
         :return: min, max for the plotted density
         """
         param = self._check_param(root, param)
-        ax = self.get_axes(ax, pars=(param,))
+        ax = self.get_axes(ax)
+        if getattr(ax, "getdist_params", None) is None:
+            # otherwise keep existing names, since param has the name used by this root
+            ax.getdist_params = (param,)
         normalized = normalized if normalized is not None else self.settings.norm_1d_density
         if isinstance(root, MixtureND):
             density = root.density1D(param.name)
@@ -1113,7 +1116,8 @@ class GetDistPlotter(_BaseObject):
         ax = self.get_axes(ax)
         if density is None:
             param1, param2 = self.get_param_array(root, param_pair or [param1, param2])
-            if getattr(ax, "getdist_params", None) is None:
+            if plotno == 0 or getattr(ax, "getdist_params", None) is None:
+                # otherwise keep existing names, since later roots can use different names
                 ax.getdist_params = (param1, param2)
             if mask_function is not None:
                 samples = self.samples_for_root(root)
@@ -1968,14 +1972,7 @@ class GetDistPlotter(_BaseObject):
         :return: list of :class:`~.paramnames.ParamInfo` instances for the parameters
         """
         root, roots = (roots[0], roots) if isinstance(roots, (list, tuple)) else (roots, [roots])
-        if hasattr(root, "param_names"):
-            names = root.param_names
-        elif hasattr(root, "paramNames"):
-            names = root.paramNames
-        elif hasattr(root, "names"):
-            names = ParamNames(names=root.names, default=getattr(root, "dim", 0))
-        else:
-            names = self.param_names_for_root(root)
+        names = self._param_names_of(root)
 
         if params is None or len(params) == 0:
             return names.names
@@ -1983,7 +1980,7 @@ class GetDistPlotter(_BaseObject):
         if isinstance(params, str):
             return names.parsWithNames(params, error=True, renames=renames)
         else:
-            params = self._expand_globs(roots, params)
+            params = self._expand_globs(roots, params, renames)
             is_param_info = [isinstance(param, ParamInfo) for param in params]
             error = [not a for a in is_param_info]
             # Add renames of given ParamInfo's to the renames dict
@@ -2018,23 +2015,50 @@ class GetDistPlotter(_BaseObject):
                 result[j] = extra_params[i]
             return result
 
-    def _expand_globs(self, roots, params):
+    def _param_names_of(self, root):
+        # get ParamNames for root name, samples, or other density object with parameter names
+        if hasattr(root, "param_names"):
+            return root.param_names
+        elif hasattr(root, "paramNames"):
+            return root.paramNames
+        elif hasattr(root, "names"):
+            return ParamNames(names=root.names, default=getattr(root, "dim", 0))
+        else:
+            return self.param_names_for_root(root)
+
+    def _expand_globs(self, roots, params, renames=None):
         # Expand patterns in list of parameters to matches from any of the roots, not repeating other parameters
         def is_glob(param):
             return isinstance(param, str) and ("*" in param or "?" in param)
 
+        def known_names(param):
+            name = getattr(param, "name", param)
+            return {name, *getattr(param, "renames", []), *makeList((renames or {}).get(name, []))}
+
         if not any(is_glob(param) for param in params):
             return params
-        used = {getattr(param, "name", param) for param in params if not is_glob(param)}
+        root_names = [self._param_names_of(root) for root in roots]
+        used = set()
+
+        def add_used(param):
+            # include all the names the same parameter has in any of the roots
+            same = known_names(param)
+            for names in root_names:
+                for par in names.names:
+                    if not same.isdisjoint(known_names(par)):
+                        same |= known_names(par)
+            used.update(same)
+
+        for param in params:
+            if not is_glob(param):
+                add_used(param)
         result = []
         for param in params:
             if is_glob(param):
-                for root in roots:
-                    names = root.paramNames if hasattr(root, "paramNames") else self.param_names_for_root(root)
+                for names in root_names:
                     for match in names.getMatches(param):
-                        known_names = {match.name, *match.renames}
-                        if not known_names & used:
-                            used |= known_names
+                        if used.isdisjoint(known_names(match)):
+                            add_used(match)
                             result.append(match)
             else:
                 result.append(param)
@@ -2569,8 +2593,7 @@ class GetDistPlotter(_BaseObject):
                         self.subplots[0, 0] = ax
                 else:
                     ax = self._subplot_number(0)
-        if pars is not None and ax is not None and getattr(ax, "getdist_params", None) is None:
-            # keep any existing names, since pars can be the names used by a later root
+        if pars is not None and ax is not None:
             ax.getdist_params = pars
         return ax
 

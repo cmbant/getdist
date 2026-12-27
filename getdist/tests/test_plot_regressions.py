@@ -49,6 +49,21 @@ class PlotRegressionTest(unittest.TestCase):
         self.assertIs(g.get_axes_for_params("a1"), g.subplots[0, 0])
         self.assertIs(g.get_axes_for_params("a1", "a2"), g.subplots[1, 0])
 
+        # new plots on the same axes
+        g = plots.get_single_plotter()
+        g.plot_1d(self.s1, "a1")
+        g.plot_2d([self.s1, other], "a1", "a2")
+        self.assertIsNotNone(g.get_axes_for_params("a1", "a2"))
+        g.plot_2d([self.s1, self.s2], "b1", "a2")
+        self.assertIsNotNone(g.get_axes_for_params("b1", "a2"))
+        g.plot_1d([self.s1, self.s2], "b2")
+        self.assertIsNotNone(g.get_axes_for_params("b2"))
+
+        # patterns do not repeat renamed parameters
+        for roots in [[self.s1, other], [other, self.s1]]:
+            for params in [["a1", "*"], ["*", "a1"], ["*"]]:
+                self.assertEqual(len(g.get_param_array(roots, params)), 4)
+
     def test_legend_offset(self):
         g = plots.get_single_plotter()
         g.plot_2d([self.s1, self.s2], "a1", "a2", colors=["red", "blue"])
