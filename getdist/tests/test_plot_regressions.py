@@ -43,6 +43,12 @@ class PlotRegressionTest(unittest.TestCase):
         ]:
             self.assertEqual([p.name for p in g.get_param_array(roots, params)], expected)
 
+        # single pattern, and parameters related through the names in another root
+        self.assertEqual([p.name for p in g.get_param_array(roots, "c*")], ["c1", "c2"])
+        x = self.s1.samples[:, :1]
+        roots = [MCSamples(samples=x, names=[a], renames={a: b}) for a, b in [("a", "m"), ("x", "m"), ("y", "x")]]
+        self.assertEqual([p.name for p in g.get_param_array(roots, ["y", "*"])], ["y"])
+
     def test_densities_cached_on_first_load(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.s1.saveAsText(os.path.join(tmp, "chain"))
@@ -88,6 +94,7 @@ class PlotRegressionTest(unittest.TestCase):
             {"contour_colors": colors, "filled": True},
             {"contour_args": [{"color": color} for color in colors]},
             {"line_args": [{"color": color} for color in colors]},
+            {"line_args": [{"color": color} for color in ["#008000", "#800080", "#ffa500"]]},
             {"line_args": {"lw": 2}, "filled": True},
             {"line_args": [{"color": "#008000"}, {"ls": "--"}], "filled": True},
         ]:
@@ -137,6 +144,12 @@ class PlotRegressionTest(unittest.TestCase):
         g = plots.get_single_plotter()
         g.plot_2d_scatter([self.s1, self.s2], "a1", "a2", line_offset=1)
         self.assertEqual(len(g.add_legend(["B"], line_offset=1).get_texts()), 1)
+        g = plots.get_single_plotter()
+        g.plot_2d_scatter([self.s1, self.s2, self.s1], "a1", "a2", line_offset=1, colors=["green", "purple"])
+        for labels in [["B"], ["B", "C"]]:
+            legend = g.add_legend(labels, line_offset=1)
+            self.assertEqual(matplotlib.colors.to_hex(legend.get_lines()[0].get_color()), "#008000")
+        self.assertEqual(len(legend.get_lines()), 2)
 
     def test_inputs_and_settings_not_modified(self):
         g = plots.get_single_plotter()

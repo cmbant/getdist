@@ -979,9 +979,8 @@ class MCSamples(Chains):
                     in_chain_var[j] += np.dot(chain.weights, chain.diffs[j] ** 2)
 
                 in_chain_var[j] /= self.norm
-                lines += (
-                    parNames[j] + f"{math.sqrt(between_chain_var[j] / in_chain_var[j]):10.4f}  {self.parLabel(j)}\n"
-                )
+                ratio = between_chain_var[j] / in_chain_var[j] if in_chain_var[j] > 0 else np.inf
+                lines += parNames[j] + f"{math.sqrt(ratio):10.4f}  {self.parLabel(j)}\n"
             lines += "\n"
 
         nparamMC = self.paramNames.numNonDerived()

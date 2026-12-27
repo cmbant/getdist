@@ -1,3 +1,4 @@
+import ast
 import copy
 import logging
 import os
@@ -1044,7 +1045,7 @@ class MainWindow(QMainWindow):
                         self.custom_plot_settings[key] = value
                     else:
                         try:
-                            self.custom_plot_settings[key] = eval(value)
+                            self.custom_plot_settings[key] = ast.literal_eval(value)
                         except:
                             import re
 

@@ -540,7 +540,7 @@ class WeightedSamples:
         uncorr_term = 0
         nav = 0
         # first get expected value of each term for uncorrelated samples
-        for k in range(uncorr_len, uncorr_len + 5):
+        for k in range(uncorr_len, min(uncorr_len + 5, self.numrows)):
             nav += self.numrows - k
             diff2 = (d[:-k] - d[k:]) ** 2 / kernel_std**2
             uncorr_term += np.dot(np.exp(-diff2 / 4) * self.weights[:-k], self.weights[k:])
@@ -637,7 +637,7 @@ class WeightedSamples:
         uncorr_term = 0
         nav = 0
         # first get expected value of each term for uncorrelated samples
-        for k in range(uncorr_len, uncorr_len + 5):
+        for k in range(uncorr_len, min(uncorr_len + 5, self.numrows)):
             nav += self.numrows - k
             delta = np.vstack((d1[:-k] - d1[k:], d2[:-k] - d2[k:]))
             diff2 = np.sum(delta * kernel_inv.dot(delta), 0)

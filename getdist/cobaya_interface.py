@@ -153,23 +153,24 @@ def get_info_params(info):
     priors = [_prior_1d_name] + list(info.get(_prior) or [])
     likes = list(info.get(_likelihood))
     # Account for post
-    remove = info.get(_post, {}).get("remove", {})
+    post = info.get(_post) or {}
+    remove = post.get("remove") or {}
     for param in remove.get(_params, []) or []:
         info_params_full.pop(param, None)
     for like in str_to_list(remove.get(_likelihood) or []):
         likes.remove(like)
     for prior in str_to_list(remove.get(_prior)) or []:
         priors.remove(prior)
-    add = info.get(_post, {}).get("add", {})
+    add = post.get("add") or {}
     # Adding derived params and updating 1d priors
-    for param, pinfo in add.get(_params, {}).items():
+    for param, pinfo in (add.get(_params) or {}).items():
         pinfo_old = info_params_full.get(param)
         if isinstance(pinfo_old, Mapping) and (pinfo is None or isinstance(pinfo, Mapping)):
             # new dictionary, so as not to change the input info
             pinfo = {**pinfo_old, **(pinfo or {})}
         info_params_full[param] = pinfo
-    likes += list(add.get(_likelihood, []))
-    priors += list(add.get(_prior, []))
+    likes += str_to_list(add.get(_likelihood) or [])
+    priors += str_to_list(add.get(_prior) or [])
     # Add the prior and the likelihood as derived parameters
     info_params_full[_minuslogprior] = {_p_label: r"-\log\pi"}
     for prior in priors:

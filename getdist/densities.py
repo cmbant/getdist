@@ -46,6 +46,8 @@ def getContourLevels(inbins, contours=defaultContours, missing_norm=0, half_edge
     indexes = heights.argsort()
     # Edge weights apply only to the cumulative mass.
     cumsum = np.cumsum(abins.reshape(-1)[indexes])
+    # rounding can make norm slightly larger than the cumulative sum
+    targets = np.minimum(targets, cumsum[-1])
     ixs = np.searchsorted(cumsum, targets)
     for i, ix in enumerate(ixs):
         if ix == 0:

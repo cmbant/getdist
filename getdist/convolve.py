@@ -348,9 +348,8 @@ def convolve1D_periodic(x, y, cache=None, cache_args=(1, 2)):
         yfft = None
     if yfft is None:
         hpad = np.zeros(N, dtype=float)
-        hpad[:M] = y
-        # roll so that center element aligns with current index in convolution
-        hpad = np.roll(hpad, -(M // 2))
+        # center element aligns with current index in convolution, wrapping any kernel wider than the period
+        np.add.at(hpad, (np.arange(M) - M // 2) % N, y)
         yfft = np.fft.rfft(hpad)
         if cache is not None and 2 in cache_args:
             cache[key_y] = yfft

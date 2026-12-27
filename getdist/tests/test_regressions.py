@@ -7,8 +7,9 @@ import numpy as np
 from getdist import IniFile, chains, loadMCSamples
 from getdist.chains import WeightedSamples, chainFiles, findChainFileRoot
 from getdist.cobaya_interface import get_burn_removed, get_info_params, get_sampler_type
-from getdist.convolve import convolve2D, convolveGaussianDCT
+from getdist.convolve import convolve1D_periodic, convolve2D, convolveGaussianDCT
 from getdist.covmat import CovMat
+from getdist.densities import getContourLevels
 from getdist.mcsamples import MCSamples
 from getdist.types import BestFit, NumberFormatter, ResultTable
 from getdist.yaml_tools import yaml_load
@@ -91,7 +92,8 @@ class SamplesTest(unittest.TestCase):
         self.assertEqual(samples.ranges.fixedValue("d"), 0.5)
         fixed[500:, 2] = 1.5
         samples = MCSamples(samples=[fixed[:500], fixed[500:]], names=self.names)
-        self.assertIn("---", samples.getConvergeTests())
+        with np.errstate(all="raise"):
+            self.assertIn("---", samples.getConvergeTests())
 
     def test_statistics(self):
         samples = MCSamples(samples=self.x, weights=np.arange(1.0, 1001), names=self.names)
@@ -245,6 +247,21 @@ class NumericsTest(unittest.TestCase):
                     expected[-1] = expected[0]
                 np.testing.assert_allclose(convolve2D(x, kernel, mode), expected)
         self.assertEqual(convolveGaussianDCT(np.ones(100), 3.0).shape, (100,))
+        # 1D, with kernels narrower and wider than the period
+        x = np.random.default_rng(3).normal(size=12)
+        wrapped = np.append(x[0] + x[-1], x[1:-1])
+        for width in [3, 6, 15, 26]:
+            kernel = np.arange(1.0, width + 1)
+            expected = [
+                sum(kernel[k] * wrapped[(i + width // 2 - k) % 11] for k in range(width)) for i in [*range(11), 0]
+            ]
+            np.testing.assert_allclose(convolve1D_periodic(x, kernel), expected)
+
+    def test_contour_level_at_maximum(self):
+        x = np.linspace(-6, 6, 61)
+        for sigma in np.linspace(0.3, 2, 20):
+            density = np.exp(-(x**2 + x[:, None] ** 2) / 2 / sigma**2)
+            np.testing.assert_allclose(getContourLevels(density, [0]), [1])
 
     def test_one_periodic_axis_density(self):
         random = np.random.default_rng(4)
@@ -272,6 +289,9 @@ class InterfaceTest(unittest.TestCase):
         self.assertEqual(get_sampler_type(info), "mcmc")
         self.assertEqual(get_burn_removed(info), 0.3)
         self.assertEqual(get_info_params(info)["a"], {"prior": [0, 1], "latex": "B"})
+        expected = get_info_params({**info, "post": {}})
+        for post in [None, {"add": None, "remove": None}, {"add": {"params": None, "likelihood": None}}]:
+            self.assertEqual(get_info_params({**info, "post": post}), expected)
         self.assertEqual(info["params"]["a"]["latex"], "A")
 
     def test_tables(self):

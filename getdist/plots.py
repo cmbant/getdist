@@ -778,6 +778,7 @@ class GetDistPlotter(_BaseObject):
             close_existing = self.auto_close
         self.extra_artists = []
         self.contours_added = []
+        self._first_contour_plotno = 0
         self.lines_added = {}
         self.param_name_sets = {}
         self.param_bounds_sets = {}
@@ -1072,6 +1073,13 @@ class GetDistPlotter(_BaseObject):
         except:
             return False
 
+    def _add_contour_proxy(self, plotno):
+        # add empty entry to contours_added, returning its index
+        if not self.contours_added:
+            self._first_contour_plotno = plotno
+        self.contours_added.append(None)
+        return len(self.contours_added) - 1
+
     def add_2d_contours(
         self,
         root,
@@ -1142,7 +1150,7 @@ class GetDistPlotter(_BaseObject):
                 )
             if density is None:
                 if add_legend_proxy:
-                    self.contours_added.append(None)
+                    self._add_contour_proxy(plotno)
                 return None
         if alpha is None:
             alpha = self._get_alpha_2d(plotno, **kwargs)
@@ -1155,8 +1163,7 @@ class GetDistPlotter(_BaseObject):
             contour_levels = density.contours
 
         if add_legend_proxy:
-            proxy_ix = len(self.contours_added)
-            self.contours_added.append(None)
+            proxy_ix = self._add_contour_proxy(plotno)
         elif None in self.contours_added and self.contours_added.index(None) == plotno:
             proxy_ix = plotno
         else:
@@ -1983,10 +1990,10 @@ class GetDistPlotter(_BaseObject):
         if params is None or len(params) == 0:
             return names.names
         # Fail only for parameters for which a string was passed
-        if isinstance(params, str):
+        if isinstance(params, str) and not ("*" in params or "?" in params):
             return names.parsWithNames(params, error=True, renames=renames)
         else:
-            params = self._expand_globs(roots, params, renames)
+            params = self._expand_globs(roots, makeList(params), renames)
             is_param_info = [isinstance(param, ParamInfo) for param in params]
             error = [not a for a in is_param_info]
             # Add renames of given ParamInfo's to the renames dict
@@ -2049,10 +2056,13 @@ class GetDistPlotter(_BaseObject):
         def add_used(param):
             # include all the names the same parameter has in any of the roots
             same = known_names(param)
-            for names in root_names:
-                for par in names.names:
-                    if not same.isdisjoint(known_names(par)):
-                        same |= known_names(par)
+            count = 0
+            while count != len(same):
+                count = len(same)
+                for names in root_names:
+                    for par in names.names:
+                        if not same.isdisjoint(known_names(par)):
+                            same |= known_names(par)
             used.update(same)
 
         for param in params:
@@ -2188,9 +2198,8 @@ class GetDistPlotter(_BaseObject):
                     if args:
                         args.pop("filled", None)
                         lines[i] = matplotlib.lines.Line2D([0, 1], [0, 1], **args)
-            if len(lines) >= line_offset + len(legend_labels):
-                # otherwise contours were themselves added with an offset
-                lines = lines[line_offset:]
+            # contours may themselves have been added with an offset
+            lines = lines[max(0, line_offset - self._first_contour_plotno) :]
 
         args = kwargs.copy()
         args["ncol"] = legend_ncol
@@ -2856,13 +2865,14 @@ class GetDistPlotter(_BaseObject):
                     line_args.append(arg)
 
         if plot_3d_with_param is not None:
-            # Set default colors of filled contours to match the 1D plots and legend
+            # Set default colors of contours to match the 1D plots and legend
             for plotno, args in enumerate(contour_args[: len(roots)]):
-                if args.get("filled") and "color" not in args:
+                if "color" not in args:
                     color = line_colors[plotno]
-                    if color is None:
+                    if color is None and args.get("filled"):
                         color = self._get_color_at_index(self.settings.solid_colors, len(roots) - plotno - 1)
-                    contour_args[plotno] = {**args, "color": color}
+                    if color is not None:
+                        contour_args[plotno] = {**args, "color": color}
             # First root is plotted as samples, so contours start from the second
             contour_args = contour_args[1 : len(roots)]
 
