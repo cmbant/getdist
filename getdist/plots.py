@@ -3743,7 +3743,11 @@ class GetDistPlotter(_BaseObject):
             if not self.fig:
                 self.make_figure()
             ax = self._subplot(0, 0, pars=tuple(params[:3]), projection="3d")
-            ax.dist = dist
+            if hasattr(ax, "set_box_aspect"):
+                # ax.dist has no effect in recent matplotlib; the default distance is 10
+                ax.set_box_aspect(None, zoom=10 / dist)
+            else:
+                ax.dist = dist
         pts = []
         for i, (root, alph, mark) in enumerate(extend_list_zip(roots, alpha, marker)):
             pts.append(

@@ -9,6 +9,7 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
+from mpl_toolkits.mplot3d import proj3d
 
 from getdist import plots
 from getdist.mcsamples import MCSamples
@@ -70,6 +71,10 @@ class PlotRegressionTest(unittest.TestCase):
             for params in [["a1", "*"], ["*", "a1"], ["*"]]:
                 self.assertEqual(len(g.get_param_array(roots, params)), 4)
 
+    @unittest.skipUnless(
+        issubclass(matplotlib.contour.ContourSet, matplotlib.collections.Collection),
+        "contours are not single collections in older matplotlib",
+    )
     def test_triangle_3d_contour_colors(self):
         to_hex = matplotlib.colors.to_hex
         s3 = MCSamples(samples=self.s1.samples + 4, names=self.names)
@@ -105,6 +110,20 @@ class PlotRegressionTest(unittest.TestCase):
         # more settings than roots
         contour_args = [{"filled": True}] * 3
         g.triangle_plot([self.s1, self.s2], ["a1", "a2"], plot_3d_with_param="b1", contour_args=contour_args)
+
+    def test_plot_4d_dist(self):
+        sizes = []
+        for dist in [10, 12, 20]:
+            g = plots.get_single_plotter()
+            g.plot_4d(self.s1, self.names, dist=dist)
+            g.fig.canvas.draw()
+            ax = g.subplots[0, 0]
+            # projected length of one edge of the axes box
+            (x0, x1), (y0, y1), (z0, _) = ax.get_xlim(), ax.get_ylim(), ax.get_zlim()
+            xs, ys, _ = proj3d.proj_transform([x0, x1], [y0, y1], [z0, z0], ax.get_proj())
+            sizes.append(np.hypot(xs[1] - xs[0], ys[1] - ys[0]))
+        self.assertGreater(sizes[0], sizes[1] * 1.1)
+        self.assertGreater(sizes[1], sizes[2] * 1.3)
 
     def test_legend_offset(self):
         g = plots.get_single_plotter()
