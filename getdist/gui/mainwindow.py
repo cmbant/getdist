@@ -1779,7 +1779,8 @@ class MainWindow(QMainWindow):
                     logging.debug(f"4d plot with params = {params!s}")
                     script += f"params = {params!s}\n"
                     setSizeForN(1, 1)
-                    colors = [c[-1] for c in self.plotter.settings.line_styles[: len(roots) - 1]]
+                    colors = [self.plotter._get_default_ls(i)[1] for i in range(len(roots) - 1)]
+                    colors = [c if isinstance(c, str) else matplotlib.colors.to_hex(c) for c in colors]
                     self.plotter.plot_4d(
                         roots,
                         params,
@@ -1866,9 +1867,10 @@ class MainWindow(QMainWindow):
                         actionText = "3D plot"
                         triplets = ["['{}', '{}', '{}']".format(*tuple(trip)) for trip in sets]
                         if len(sets) == 1:
-                            script += f"g.plot_3d(roots, {triplets[0]})\n"
                             if "scatter_size" not in self.custom_plot_settings:
+                                script += "g.settings.scatter_size = 6\n"
                                 self.plotter.settings.scatter_size = 6
+                            script += f"g.plot_3d(roots, {triplets[0]})\n"
                             self.plotter.make_figure()
                             self.plotter.plot_3d(roots, sets[0])
                         else:

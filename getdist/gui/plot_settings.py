@@ -17,7 +17,12 @@ def _parse_setting(key, text, default, evaluate):
     if isinstance(default, str):
         return text
     is_number = key in _number_settings or isinstance(default, Number) and not isinstance(default, bool)
-    if is_number and text in font_scalings and ("fontsize" in key or key == "axes_labelsize"):
+    if is_number and (
+        text in font_scalings
+        and ("fontsize" in key or key == "axes_labelsize")
+        or text in ("auto", "default", "horizontal", "vertical")
+        and "rotation" in key
+    ):
         return text
     try:
         value = evaluate(text)

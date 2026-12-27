@@ -29,6 +29,7 @@ class PlotSettingsTest(unittest.TestCase):
             ("subplot_size_ratio", "0.5", 0.5),
             ("scaling_max_axis_size", "None", None),
             ("axes_fontsize", "large", "large"),
+            ("axis_tick_x_rotation", "auto", "auto"),
             ("line_labels", "False", False),
             ("solid_colors", "['k', ('r', 'b')]", ["k", ("r", "b")]),
             ("line_styles", "tab10", "tab10"),
