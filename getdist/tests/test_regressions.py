@@ -408,8 +408,12 @@ class EffectiveSamplesKDETest(unittest.TestCase):
             parx, pary = (samples._initParamRanges(i) for i in range(2))
             N_eff = samples._get1DNeff(parx, 0), samples._get1DNeff(pary, 1)
             self.assertGreater(min(N_eff), 2500)
-            density = samples.get2DDensity("x", "y", normalized=True)
-            self.assertGreater(density.P.max(), 0.8 * 0.5 / (2 * np.pi))
+            density = samples.get2DDensity("x", "y")
+            density.normalize()
+            # should not be over-smoothed, so both peaks have close to correct height
+            for sign in (-1, 1):
+                height = np.mean(mode == sign) / (2 * np.pi)
+                self.assertAlmostEqual(density.Prob(sign * separation, sign * separation) / height, 1, delta=0.2)
 
     def test_auto_bandwidth(self):
         n = 20000
@@ -462,7 +466,9 @@ class OptimizeBandwidthTest(unittest.TestCase):
     def test_boundaries(self):
         x = np.abs(np.random.default_rng(6).standard_normal((3000, 2)))
         samples = MCSamples(samples=x, names=["x", "y"], ranges={"x": [0, None], "y": [0, None]}, ignore_rows=0)
-        density = samples.get1DDensity("x", normalized=True)
+        density = samples.get1DDensity("x")
+        density.normalize()
         self.assertAlmostEqual(density.Prob(0.0), np.sqrt(2 / np.pi), delta=0.08)
-        density = samples.get2DDensity("x", "y", normalized=True)
+        density = samples.get2DDensity("x", "y")
+        density.normalize()
         self.assertAlmostEqual(density.Prob(0.3, 0.3), 2 / np.pi * np.exp(-0.09), delta=0.08)
