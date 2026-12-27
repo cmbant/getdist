@@ -2300,7 +2300,10 @@ def main():
                                             try:
                                                 st.session_state.custom_plot_settings[key] = ast.literal_eval(value)
                                             except Exception:
-                                                if current is None or re.match(r"^[\w]+$", value):
+                                                # calculations are not evaluated, so only keep text where it is valid
+                                                if key in ("prob_label", "param_names_for_labels") or (
+                                                    current is not None and re.match(r"^[\w]+$", value)
+                                                ):
                                                     st.session_state.custom_plot_settings[key] = value
                                                 else:
                                                     raise ValueError(f"Invalid value for {key}: {value}")

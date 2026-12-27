@@ -1,4 +1,3 @@
-import ast
 import copy
 import logging
 import os
@@ -900,22 +899,17 @@ class MainWindow(QMainWindow):
         try:
             samples = self.getSamples(rootname)
             pars = self.getXParams()
-            ignore_unknown = False
             if len(pars) < 1:
                 pars = self.getXParams(fulllist=True)
-                # If no parameters selected, it shouldn't fail if some sample is missing
-                # parameters present in the first one
-                ignore_unknown = True
             if len(pars) < 1:
                 raise GuiSelectionError("Select one or more parameters first")
             # Add renames to match parameter across samples
             renames = self.paramNames.getRenames(keep_empty=True)
-            pars = [
-                getattr(samples.paramNames.parWithName(p, error=not ignore_unknown, renames=renames), "name", None)
-                for p in pars
-            ]
-            while None in pars:
-                pars.remove(None)
+            # Skip parameters that are not in the highlighted chain
+            pars = [samples.paramNames.parWithName(p, renames=renames) for p in pars]
+            pars = [p.name for p in pars if p is not None]
+            if not pars:
+                raise GuiSelectionError(f"{rootname} does not have any of the selected parameters")
             self.showMessage("Generating table....")
             cols = len(pars) // 20 + 1
             tables = [
@@ -1045,7 +1039,7 @@ class MainWindow(QMainWindow):
                         self.custom_plot_settings[key] = value
                     else:
                         try:
-                            self.custom_plot_settings[key] = ast.literal_eval(value)
+                            self.custom_plot_settings[key] = eval(value)
                         except:
                             import re
 
