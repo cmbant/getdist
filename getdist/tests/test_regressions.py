@@ -10,6 +10,7 @@ from getdist.cobaya_interface import get_burn_removed, get_info_params, get_samp
 from getdist.convolve import convolve1D_periodic, convolve2D, convolveGaussianDCT
 from getdist.covmat import CovMat
 from getdist.densities import getContourLevels
+from getdist.kde_bandwidth import multiplicative_bias_variance_factor
 from getdist.mcsamples import MCSamples
 from getdist.types import BestFit, NumberFormatter, ResultTable
 from getdist.yaml_tools import yaml_load
@@ -423,3 +424,45 @@ class EffectiveSamplesKDETest(unittest.TestCase):
         samples.getAutoBandwidth1D(np.bincount(bins, minlength=1024), par, 0, 0)
         consistent = samples.getEffectiveSamplesGaussianKDE(0, h=par.kde_h * (binmax - binmin), scale=1)
         self.assertAlmostEqual(N_eff / consistent, 1, delta=0.1)
+
+
+class OptimizeBandwidthTest(unittest.TestCase):
+    def test_variance_factor(self):
+        k = np.linspace(0, 12, 20001)
+        for order in range(3):
+            kernel2 = (1 - (1 - np.exp(-(k**2) / 2)) ** (order + 1)) ** 2
+            for dim, measure in ((1, 1 / np.pi), (2, k / (2 * np.pi))):
+                expected = np.sum(kernel2 * measure) * k[1] - (kernel2[0] / np.pi * k[1] / 2 if dim == 1 else 0)
+                self.assertAlmostEqual(multiplicative_bias_variance_factor(order, dim), expected, 6)
+
+    def test_near_optimal(self):
+        # default bandwidth should be close to the one that minimizes the actual average error
+        x = np.linspace(-6, 6, 1000)
+        scales = [0.6, 0.8, 1, 1.25, 1.6]
+
+        def pdf(means, sigmas, weights):
+            norm = np.sqrt(2 * np.pi)
+            return sum(w * np.exp(-((x - m) ** 2) / 2 / s**2) / s / norm for m, s, w in zip(means, sigmas, weights))
+
+        for params in (([0], [1], [1]), ([0, 1], [1, 0.4], [0.6, 0.4]), ([0, 1.5, 3], [1, 1, 1], [0.4, 0.2, 0.4])):
+            true = pdf(*params)
+            means, sigmas, weights = params
+            errors = np.zeros(len(scales))
+            rng = np.random.default_rng(3)
+            for _ in range(12):
+                mode = rng.choice(len(means), 3000, p=weights)
+                values = np.array(means)[mode] + np.array(sigmas)[mode] * rng.standard_normal(3000)
+                samples = MCSamples(samples=values, names=["x"], ignore_rows=0)
+                for i, scale in enumerate(scales):
+                    density = samples.get1DDensityGridData("x", smooth_scale_1D=-scale)
+                    density.normalize()
+                    errors[i] += np.sum((density.Prob(x) - true) ** 2)
+            self.assertLess(errors[2], 1.1 * np.min(errors))
+
+    def test_boundaries(self):
+        x = np.abs(np.random.default_rng(6).standard_normal((3000, 2)))
+        samples = MCSamples(samples=x, names=["x", "y"], ranges={"x": [0, None], "y": [0, None]}, ignore_rows=0)
+        density = samples.get1DDensity("x", normalized=True)
+        self.assertAlmostEqual(density.Prob(0.0), np.sqrt(2 / np.pi), delta=0.08)
+        density = samples.get2DDensity("x", "y", normalized=True)
+        self.assertAlmostEqual(density.Prob(0.3, 0.3), 2 / np.pi * np.exp(-0.09), delta=0.08)

@@ -1,5 +1,6 @@
 import logging
 import warnings
+from math import comb
 
 import numpy as np
 from scipy import fftpack
@@ -78,6 +79,64 @@ def _bandwidth_fixed_point(h, N, I, logI, a2):
         if not f:
             raise KDEError("zero f in _bandwidth_fixed_point (non-convergence)")
     return h - (2 * N * rootpi * f) ** (-1.0 / 5)
+
+
+def multiplicative_bias_variance_factor(order, dim=1):
+    """
+    Integral of the square of the effective (Gaussian) kernel for an estimator with multiplicative bias correction,
+    for unit kernel covariance. The variance of the density estimate integrates to this/(N_eff det(kernel cov)^{1/2}).
+    For small fluctuations the effective kernel is 1-(1-K)^{order+1} in harmonic space (2K - K^2 for order=1).
+
+    :param order: multiplicative bias correction order (0 is basic Parzen kernel)
+    :param dim: number of dimensions
+    """
+    coeffs = [(-1) ** (i + 1) * comb(order + 1, i) for i in range(1, order + 2)]
+    return sum(
+        c1 * c2 * (2 * np.pi * (i + j)) ** (-dim / 2)
+        for i, c1 in enumerate(coeffs, 1)
+        for j, c2 in enumerate(coeffs, 1)
+    )
+
+
+def optimize_bandwidth_scale(bins, smooth, variance, dim=1, max_scale=None, iterations=2):
+    """
+    Get scaling of an approximate bandwidth to minimize the estimated mean integrated squared error (MISE) for any
+    density estimator, given how it acts on binned samples. The bias is estimated from the change when the estimator is
+    applied to a (noise-free) pilot density, for which we use the density estimate with the current best bandwidth.
+    Since it uses the actual estimator, this includes the effect of boundaries and bias corrections at all orders.
+
+    :param bins: array of binned sample weights
+    :param smooth: function smooth(bins, scale) giving the expected number in each bin with bandwidth scaled by scale
+    :param variance: integrated variance of the density estimate for scale=1 (for density normalized to sum to one)
+    :param dim: number of dimensions
+    :param max_scale: maximum value of the scaling to use
+    :param iterations: number of times to update the pilot density
+    :return: optimal scaling
+    """
+    scales = np.geomspace(0.45, 3.2, 11)
+    if max_scale is not None:
+        scales = scales[scales <= max_scale]
+        if len(scales) < 3:
+            return min(1.0, max_scale)
+
+    def normalized(density):
+        density = np.maximum(density, 0)
+        return density / np.sum(density)
+
+    scale = 1.0
+    for _ in range(iterations):
+        pilot = normalized(smooth(bins, scale))
+        mise = np.array([np.sum((normalized(smooth(pilot, x)) - pilot) ** 2) + variance / x**dim for x in scales])
+        if not np.all(np.isfinite(mise)):
+            raise KDEError("bandwidth optimization failed")
+        i = np.argmin(mise)
+        scale = scales[i]
+        if 0 < i < len(scales) - 1:
+            # quadratic interpolation (in uniformly-spaced log scale)
+            left, mid, right = mise[i - 1 : i + 2]
+            if left + right > 2 * mid:
+                scale *= (scales[1] / scales[0]) ** ((left - right) / (left + right - 2 * mid) / 2)
+    return scale
 
 
 def bin_samples(samples, range_min=None, range_max=None, nbins=2046, edge_fac=0.1):

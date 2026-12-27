@@ -130,7 +130,7 @@ class GetDistTest(unittest.TestCase):
         samples = self.testdists.cut_correlated.MCSamples(12000, logLikes=False, random_state=10)
         stats = samples.getMargeStats()
         lims = stats.parWithName("x").limits
-        self.assertAlmostEqual(lims[0].lower, 0.2077, 3)
+        self.assertAlmostEqual(lims[0].lower, 0.2050, 3)  # exact answer 0.2062
         self.assertAlmostEqual(lims[1].lower, 0.0574, 3)
         self.assertTrue(lims[2].onetail_lower)
 

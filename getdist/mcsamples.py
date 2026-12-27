@@ -1266,7 +1266,7 @@ class MCSamples(Chains):
         """
         Get optimized kernel density bandwidth (in units of the range of the bins)
         Based on optimal Improved Sheather-Jones bandwidth for basic Parzen kernel, then scaled if higher-order method
-        being used. For details see the notes at `arXiv:1910.13970 <https://arxiv.org/abs/1910.13970>`_.
+        being used, and optimized to minimize the estimated error of the bias-corrected density. For details see the notes at `arXiv:1910.13970 <https://arxiv.org/abs/1910.13970>`_.
 
         :param bins: numpy array of binned weights for the samples
         :param par: A :class:`~.paramnames.ParamInfo` instance for the parameter to analyse
@@ -1305,9 +1305,43 @@ class MCSamples(Chains):
             # Here we just take unit prefactor relative to Gaussian
             # and rescale the optimal h for standard KDE to accounts for higher order scaling
             # Should be about 1.3 x larger for Gaussian, but smaller in some other cases
-            return h * N_eff ** (1.0 / 5 - 1.0 / (4 * m + 5))
-        else:
-            return h
+            h *= N_eff ** (1.0 / 5 - 1.0 / (4 * m + 5))
+            if kernel_order <= 1 or par.has_limits:
+                # Rule of thumb does not account for the shape or boundaries, so use it as starting point to optimize
+                # (not for higher-order kernels without boundaries, which have different variance)
+                h *= self._optimizeBandwidthScale1D(bins, par, h, N_eff, kernel_order, m)
+        return h
+
+    @staticmethod
+    def _getEdgeWeights(par, num_bins):
+        # relative width of the bins, since bins at a hard prior boundary only have half width
+        widths = np.ones(num_bins)
+        if par.has_limits_bot or par.periodic:
+            widths[0] = 0.5
+        if par.has_limits_top or par.periodic:
+            widths[-1] = 0.5
+        return widths
+
+    def _optimizeBandwidthScale1D(self, bins, par, h, N_eff, boundary_correction_order, mult_bias_correction_order):
+        smooth_1D = h * (bins.size - 1)
+        widths = self._getEdgeWeights(par, bins.size)
+
+        def smooth(x, scale):
+            return (
+                widths
+                * (
+                    self._smooth1DBins(
+                        x, par, max(1.0, scale * smooth_1D), boundary_correction_order, mult_bias_correction_order
+                    )[0]
+                )
+            )
+
+        variance = kde.multiplicative_bias_variance_factor(mult_bias_correction_order) / (N_eff * smooth_1D)
+        try:
+            return kde.optimize_bandwidth_scale(bins, smooth, variance, max_scale=0.2 / h)
+        except kde.KDEError as e:
+            logging.warning("Using rule of thumb bandwidth for %s: %s", par.name, e)
+            return 1.0
 
     def getAutoBandwidth2D(
         self,
@@ -1324,11 +1358,15 @@ class MCSamples(Chains):
         min_corr=0.2,
         N_eff=None,
         use_2D_Neff=None,
+        boundary_correction_order=None,
+        mask_function=None,
     ):
         """
         Get optimized kernel density bandwidth matrix in parameter units, using Improved Sheather Jones method in
         sheared parameters. The shearing is determined using the covariance, so you know the distribution is
         multi-modal, potentially giving 'fake' correlation, turn off shearing by setting min_corr=1.
+        If using multiplicative bias correction, the overall scale of the matrix is then optimized to minimize the
+        estimated error of the bias-corrected density.
         For details see the notes `arXiv:1910.13970 <https://arxiv.org/abs/1910.13970>`_.
 
         :param bins: 2D numpy array of binned weights
@@ -1348,6 +1386,8 @@ class MCSamples(Chains):
                       (see :meth:`~.chains.WeightedSamples.getEffectiveSamplesGaussianKDE_2d`)
         :param use_2D_Neff: if N_eff not specified, whether to use 2D estimate of effective number, or approximate from
                             the minimum of the 1D results (default from use_effective_samples_2D setting)
+        :param boundary_correction_order: boundary correction order, by default taken from instance settings
+        :param mask_function: optional function for non-trivial priors, see :meth:`get2DDensityGridData`
         :return: kernel density bandwidth matrix in parameter units
         """
         if N_eff is None:
@@ -1454,8 +1494,76 @@ class MCSamples(Chains):
             scale = 1.1 * N_eff ** (1.0 / 6 - 1.0 / (2 + 4 * (1 + mult_bias_correction_order)))
             hx *= scale
             hy *= scale
+            if boundary_correction_order is None:
+                boundary_correction_order = self.boundary_correction_order
+            # Rule of thumb does not account for the shape or boundaries, so use it as starting point to optimize
+            scale = self._optimizeBandwidthScale2D(
+                parx,
+                pary,
+                paramx,
+                paramy,
+                hx,
+                hy,
+                c,
+                N_eff,
+                base_fine_bins_2D,
+                boundary_correction_order,
+                mult_bias_correction_order,
+                mask_function,
+            )
+            hx *= scale
+            hy *= scale
             logging.debug("hx/sig, hy/sig, corr, scale =%s, %s, %s, %s", hx / parx.err, hy / pary.err, c, scale)
         return hx, hy, c
+
+    def _optimizeBandwidthScale2D(
+        self,
+        parx,
+        pary,
+        paramx,
+        paramy,
+        hx,
+        hy,
+        corr,
+        N_eff,
+        max_bins,
+        boundary_correction_order,
+        mult_bias_correction_order,
+        mask_function=None,
+    ):
+        # Get optimal scaling of the bandwidth matrix. For speed use only enough bins to resolve the kernel.
+        x, y = self.samples[:, paramx], self.samples[:, paramy]
+        ranges = [self._binSamples(param[:1], par, 2)[1] for param, par in ((x, parx), (y, pary))]
+        width = min(hx / ranges[0], hy / ranges[1]) * np.sqrt(1 - corr**2)
+        num_bins = int(min(max_bins, max(48, 2.5 / width)))
+        ixs, finewidthx, xbinmin, _ = self._binSamples(x, parx, num_bins)
+        iys, finewidthy, ybinmin, _ = self._binSamples(y, pary, num_bins)
+        bins, _ = self._make2Dhist(ixs, iys, num_bins, num_bins)
+        rx, ry = hx / finewidthx, hy / finewidthy
+        widths = np.outer(self._getEdgeWeights(pary, num_bins), self._getEdgeWeights(parx, num_bins))
+
+        def smooth(hist, scale):
+            density = self._smooth2DBins(
+                hist,
+                parx,
+                pary,
+                rx * scale,
+                ry * scale,
+                corr,
+                boundary_correction_order,
+                mult_bias_correction_order,
+                mask_function,
+                (xbinmin, ybinmin, finewidthx, finewidthy),
+            )[0]
+            return widths * density
+
+        variance = kde.multiplicative_bias_variance_factor(mult_bias_correction_order, 2)
+        variance /= N_eff * rx * ry * np.sqrt(1 - corr**2)
+        try:
+            return kde.optimize_bandwidth_scale(bins, smooth, variance, dim=2, max_scale=0.2 * num_bins / max(rx, ry))
+        except kde.KDEError as e:
+            logging.warning("Using rule of thumb bandwidth for %s, %s: %s", parx.name, pary.name, e)
+            return 1.0
 
     def _initParamRanges(self, j, paramConfid=None):
         if isinstance(j, str):
@@ -1624,17 +1732,44 @@ class MCSamples(Chains):
             "%s 1D sigma_range, std: %s, %s; smooth_1D_bins: %s ", par.name, par.sigma_range, par.err, smooth_1D
         )
 
+        P, rawbins, convolve = self._smooth1DBins(
+            bins, par, smooth_1D, boundary_correction_order, mult_bias_correction_order
+        )
+        fine_x = np.linspace(binmin, binmax, fine_bins)
+        density1D = Density1D(fine_x, P=P, view_ranges=[par.range_min, par.range_max])
+
+        density1D.normalize("max", in_place=True)
+        if not kwargs:
+            self.density1D[par.name] = density1D
+
+        if meanlikes:
+            ix = density1D.P > 0
+            finebinlikes[ix] /= density1D.P[ix]
+            binlikes = convolve(finebinlikes)
+            binlikes[ix] *= density1D.P[ix] / rawbins[ix]
+            if self.shade_likes_is_mean_loglikes:
+                maxbin = np.min(binlikes)
+                binlikes = np.where((binlikes - maxbin) < 30, np.exp(-(binlikes - maxbin)), 0)
+                binlikes[rawbins == 0] = 0
+            binlikes /= np.max(binlikes)
+            density1D.likes = binlikes
+        else:
+            density1D.likes = None
+
+        return density1D
+
+    @staticmethod
+    def _smooth1DBins(bins, par, smooth_1D, boundary_correction_order, mult_bias_correction_order):
+        # Kernel density estimate from binned samples, with smooth_1D the kernel width in units of the bin width.
+        # Returns unnormalized density, basic convolution of the bins, and function to convolve with the kernel
+        fine_bins = bins.size
         winw = min(round(2.5 * smooth_1D), ((fine_bins - 1) if par.periodic else fine_bins) // 2 - 2)
         kernel = Kernel1D(winw, smooth_1D)
 
         cache = {}
         convolution_mode = "periodic" if par.periodic else "same"
-        conv = convolve1D(bins, kernel.Win, convolution_mode, cache=cache)
-        fine_x = np.linspace(binmin, binmax, fine_bins)
-        density1D = Density1D(fine_x, P=conv, view_ranges=[par.range_min, par.range_max])
-
-        if meanlikes:
-            rawbins = conv.copy()
+        P = convolve1D(bins, kernel.Win, convolution_mode, cache=cache)
+        rawbins = P.copy()
 
         if par.has_limits and not par.periodic and boundary_correction_order >= 0:
             # correct for cuts allowing for normalization over window
@@ -1646,11 +1781,11 @@ class MCSamples(Chains):
                 prior_mask[-(winw + 1)] = 0.5
                 prior_mask[-winw:] = 0
             a0 = convolve1D(prior_mask, kernel.Win, "valid", cache=cache)
-            ix = np.nonzero(a0 * density1D.P)
+            ix = np.nonzero(a0 * P)
             a0 = a0[ix]
-            normed = density1D.P[ix] / a0
+            normed = P[ix] / a0
             if boundary_correction_order == 0:
-                density1D.P[ix] = normed
+                P[ix] = normed
             elif boundary_correction_order <= 2:
                 # linear boundary kernel, e.g. Jones 1993, Jones and Foster 1996
                 # www3.stat.sinica.edu.tw/statistica/oldpdf/A6n414.pdf after Eq 1b, expressed for general prior mask
@@ -1660,7 +1795,7 @@ class MCSamples(Chains):
                 a2 = convolve1D(prior_mask, xWin * kernel.x, "valid", cache=cache, cache_args=[1])[ix]
                 xP = convolve1D(bins, xWin, "same", cache=cache)[ix]
                 if boundary_correction_order == 1:
-                    corrected = (density1D.P[ix] * a2 - xP * a1) / (a0 * a2 - a1**2)
+                    corrected = (P[ix] * a2 - xP * a1) / (a0 * a2 - a1**2)
                 else:
                     # quadratic correction
                     a3 = convolve1D(prior_mask, xWin * kernel.x**2, "valid", cache=cache, cache_args=[1])[ix]
@@ -1670,8 +1805,8 @@ class MCSamples(Chains):
                     A = a4 * a2 - a3**2
                     B = a2 * a3 - a4 * a1
                     C = a3 * a1 - a2**2
-                    corrected = (density1D.P[ix] * A + xP * B + x2P * C) / denom
-                density1D.P[ix] = normed * np.exp(np.minimum(corrected / normed, 4) - 1)
+                    corrected = (P[ix] * A + xP * B + x2P * C) / denom
+                P[ix] = normed * np.exp(np.minimum(corrected / normed, 4) - 1)
             else:
                 raise SettingError("Unknown boundary_correction_order (expected 0, 1, 2)")
         elif not par.periodic and boundary_correction_order == 2:
@@ -1681,9 +1816,9 @@ class MCSamples(Chains):
             x2P = convolve1D(bins, xWin2, "same", cache=cache)
             a2 = np.sum(xWin2)
             a4 = np.dot(xWin2, kernel.x**2)
-            corrected = (density1D.P * a4 - a2 * x2P) / (a4 - a2**2)
-            ix = density1D.P > 0
-            density1D.P[ix] *= np.exp(np.minimum(corrected[ix] / density1D.P[ix], 2) - 1)
+            corrected = (P * a4 - a2 * x2P) / (a4 - a2**2)
+            ix = P > 0
+            P[ix] *= np.exp(np.minimum(corrected[ix] / P[ix], 2) - 1)
 
         if mult_bias_correction_order:
             if not par.periodic:
@@ -1696,33 +1831,15 @@ class MCSamples(Chains):
             for _ in range(mult_bias_correction_order):
                 # estimate using flattened samples to remove second order biases
                 # mostly good performance, see https://www.jstor.org/stable/2965571 method 3,1 for first order
-                prob1 = density1D.P.copy()
+                prob1 = P.copy()
                 prob1[prob1 == 0] = 1
                 fine = bins / prob1
                 conv = convolve1D(fine, kernel.Win, convolution_mode, cache=cache, cache_args=[2])
-                density1D.setP(density1D.P * conv)
+                P = P * conv
                 if not par.periodic:
-                    density1D.P /= a0
+                    P /= a0
 
-        density1D.normalize("max", in_place=True)
-        if not kwargs:
-            self.density1D[par.name] = density1D
-
-        if meanlikes:
-            ix = density1D.P > 0
-            finebinlikes[ix] /= density1D.P[ix]
-            binlikes = convolve1D(finebinlikes, kernel.Win, convolution_mode, cache=cache, cache_args=[2])
-            binlikes[ix] *= density1D.P[ix] / rawbins[ix]
-            if self.shade_likes_is_mean_loglikes:
-                maxbin = np.min(binlikes)
-                binlikes = np.where((binlikes - maxbin) < 30, np.exp(-(binlikes - maxbin)), 0)
-                binlikes[rawbins == 0] = 0
-            binlikes /= np.max(binlikes)
-            density1D.likes = binlikes
-        else:
-            density1D.likes = None
-
-        return density1D
+        return P, rawbins, lambda x: convolve1D(x, kernel.Win, convolution_mode, cache=cache, cache_args=[2])
 
     def _setEdgeMask2D(self, parx, pary, prior_mask, winw):
         # Only apply edge masks on non-periodic axes; periodic axes have no boundaries
@@ -1749,6 +1866,144 @@ class MCSamples(Chains):
         if not periodic_y:
             prior_mask[:winw:] = 0
             prior_mask[-winw:, :] = 0
+
+    def _smooth2DBins(
+        self,
+        histbins,
+        parx,
+        pary,
+        rx,
+        ry,
+        corr,
+        boundary_correction_order,
+        mult_bias_correction_order,
+        mask_function=None,
+        grid=None,
+        finebinlikes=None,
+    ):
+        # Kernel density estimate from 2D binned samples, with rx, ry the kernel widths in units of the bin widths.
+        # grid is (xbinmin, ybinmin, finewidthx, finewidthy), only used for mask_function.
+        # Returns unnormalized density, smoothed likelihoods (if finebinlikes set) and mask (if mask_function set)
+        ysize, xsize = histbins.shape
+        has_prior = parx.has_limits or pary.has_limits or mask_function
+        smooth_scale = float(max(rx, ry))
+        winw = max(1, round(2.5 * smooth_scale))
+        Cinv = np.linalg.inv(np.array([[ry**2, rx * ry * corr], [rx * ry * corr, rx**2]]))
+        ix1, ix2 = np.mgrid[-winw : winw + 1, -winw : winw + 1]
+        Win = np.exp(-(ix1**2 * Cinv[0, 0] + ix2**2 * Cinv[1, 1] + 2 * Cinv[1, 0] * ix1 * ix2) / 2)
+        Win /= np.sum(Win)
+
+        cache = {}
+        convolvesize = xsize + 2 * winw + Win.shape[0]  # larger than needed for selecting fft pixel count
+
+        # Determine convolution mode based on parameter periodicity
+        if parx.periodic and pary.periodic:
+            convolution_mode = "periodic_both"
+        elif parx.periodic:
+            convolution_mode = "periodic_x"
+        elif pary.periodic:
+            convolution_mode = "periodic_y"
+        else:
+            convolution_mode = "same"
+
+        bins2D = convolve2D(histbins, Win, convolution_mode, largest_size=convolvesize, cache=cache)
+
+        if finebinlikes is not None:
+            bin2Dlikes = convolve2D(
+                finebinlikes, Win, convolution_mode, largest_size=convolvesize, cache=cache, cache_args=[2]
+            )
+            if mult_bias_correction_order:
+                ix = bin2Dlikes > 0
+                finebinlikes[ix] /= bin2Dlikes[ix]
+                likes2 = convolve2D(
+                    finebinlikes, Win, convolution_mode, largest_size=convolvesize, cache=cache, cache_args=[2]
+                )
+                likes2[ix] *= bin2Dlikes[ix]
+                bin2Dlikes = likes2
+            mx = 1e-4 * np.max(bins2D)
+            bin2Dlikes[bins2D > mx] /= bins2D[bins2D > mx]
+            bin2Dlikes[bins2D <= mx] = 0
+        else:
+            bin2Dlikes = None
+
+        bool_mask = None
+
+        if has_prior and boundary_correction_order >= 0 or mult_bias_correction_order or mask_function:
+            # Always pad by winw in both axes so that 'valid' convolution returns (ysize, xsize)
+            # Masks are only applied on non-periodic axes; periodic axes remain as ones.
+            prior_mask = np.ones((ysize + 2 * winw, xsize + 2 * winw))
+            if mask_function:
+                xbinmin, ybinmin, finewidthx, finewidthy = grid
+                mask_function(
+                    xbinmin - winw * finewidthx,
+                    ybinmin - winw * finewidthy,
+                    finewidthx,
+                    finewidthy,
+                    prior_mask,
+                )
+                bool_mask = prior_mask[winw:-winw, winw:-winw] < 1e-8
+
+        if has_prior and boundary_correction_order >= 0 and not (parx.periodic and pary.periodic):
+            # Correct for edge effects; if only one axis is periodic still correct on the other axis
+            self._setEdgeMask2D(parx, pary, prior_mask, winw)
+            # Use 'valid' on the padded prior_mask so the result is (ysize, xsize)
+            # For periodic axes prior_mask is ones along that axis, so this is consistent
+            a00 = convolve2D(prior_mask, Win, "valid", largest_size=convolvesize, cache=cache)
+            ix = a00 * bins2D > np.max(bins2D) * 1e-8
+            a00 = a00[ix]
+            normed = bins2D[ix] / a00
+            if boundary_correction_order == 0:
+                # simple boundary correction by normalization
+                bins2D[ix] = normed
+            elif boundary_correction_order == 1:
+                # linear boundary correction
+                indexes = np.arange(-winw, winw + 1)
+                y = np.empty(Win.shape)
+                for i in range(Win.shape[0]):
+                    y[:, i] = indexes
+                winx = Win * indexes
+                winy = Win * y
+                a10 = convolve2D(prior_mask, winx, "valid", largest_size=convolvesize, cache=cache)[ix]
+                a01 = convolve2D(prior_mask, winy, "valid", largest_size=convolvesize, cache=cache)[ix]
+                a20 = convolve2D(
+                    prior_mask, winx * indexes, "valid", largest_size=convolvesize, cache=cache, cache_args=[1]
+                )[ix]
+                a02 = convolve2D(prior_mask, winy * y, "valid", largest_size=convolvesize, cache=cache, cache_args=[1])[
+                    ix
+                ]
+                a11 = convolve2D(
+                    prior_mask, winy * indexes, "valid", largest_size=convolvesize, cache=cache, cache_args=[1]
+                )[ix]
+                xP = convolve2D(histbins, winx, convolution_mode, largest_size=convolvesize, cache=cache)[ix]
+                yP = convolve2D(histbins, winy, convolution_mode, largest_size=convolvesize, cache=cache)[ix]
+                denom = a20 * a01**2 + a10**2 * a02 - a00 * a02 * a20 + a11**2 * a00 - 2 * a01 * a10 * a11
+                A = a11**2 - a02 * a20
+                Ax = a10 * a02 - a01 * a11
+                Ay = a01 * a20 - a10 * a11
+                corrected = (bins2D[ix] * A + xP * Ax + yP * Ay) / denom
+                bins2D[ix] = normed * np.exp(np.minimum(corrected / normed, 4) - 1)
+            else:
+                raise SettingError("unknown boundary_correction_order (expected 0 or 1)")
+
+        if mult_bias_correction_order and not (parx.periodic and pary.periodic):
+            # If only one axis is periodic still correct on the non-periodic edges
+            self._setAllEdgeMask2D(prior_mask, winw, periodic_x=parx.periodic, periodic_y=pary.periodic)
+            # Use 'valid' on the padded prior_mask so the result is (ysize, xsize)
+            a00 = convolve2D(prior_mask, Win, "valid", largest_size=convolvesize, cache=cache, cache_args=[2])
+            for _ in range(mult_bias_correction_order):
+                box = histbins.copy()
+                ix2 = bins2D > np.max(bins2D) * 1e-8
+                box[ix2] /= bins2D[ix2]
+                bins2D *= convolve2D(box, Win, convolution_mode, largest_size=convolvesize, cache=cache, cache_args=[2])
+                if mask_function:
+                    bins2D[~bool_mask] /= a00[~bool_mask]
+                else:
+                    bins2D /= a00
+
+        if mask_function:
+            bins2D[bool_mask] = 0
+
+        return bins2D, bin2Dlikes, bool_mask
 
     def _getScaleForParam(self, par):
         # Also ensures that the 1D limits are initialized
@@ -1830,8 +2085,6 @@ class MCSamples(Chains):
         mult_bias_correction_order = kwargs.get("mult_bias_correction_order", self.mult_bias_correction_order)
         smooth_scale_2D = float(kwargs.get("smooth_scale_2D", self.smooth_scale_2D))
 
-        has_prior = parx.has_limits or pary.has_limits or mask_function
-
         corr = self.getCorrelationMatrix()[j2][j]
         actual_corr = corr
         if abs(abs(corr) - 1.0) <= 1e-8:
@@ -1882,6 +2135,8 @@ class MCSamples(Chains):
                 ybinmax - ybinmin,
                 base_fine_bins_2D,
                 mult_bias_correction_order=mult_bias_correction_order,
+                boundary_correction_order=boundary_correction_order,
+                mask_function=mask_function,
             )
 
             rx = rx * abs(smooth_scale_2D) / finewidthx
@@ -1899,123 +2154,21 @@ class MCSamples(Chains):
         if smooth_scale < 2:
             logging.warning("fine_bins_2D not large enough for optimal density: %s, %s", parx.name, pary.name)
 
-        winw = max(1, round(2.5 * smooth_scale))
-        Cinv = np.linalg.inv(np.array([[ry**2, rx * ry * corr], [rx * ry * corr, rx**2]]))
-        ix1, ix2 = np.mgrid[-winw : winw + 1, -winw : winw + 1]
-        Win = np.exp(-(ix1**2 * Cinv[0, 0] + ix2**2 * Cinv[1, 1] + 2 * Cinv[1, 0] * ix1 * ix2) / 2)
-        Win /= np.sum(Win)
-
         logging.debug("time 2D binning and bandwidth: %s ; bins: %s", time.time() - start, fine_bins_2D)
         start = time.time()
-        cache = {}
-        convolvesize = xsize + 2 * winw + Win.shape[0]  # larger than needed for selecting fft pixel count
-
-        # Determine convolution mode based on parameter periodicity
-        if parx.periodic and pary.periodic:
-            convolution_mode = "periodic_both"
-        elif parx.periodic:
-            convolution_mode = "periodic_x"
-        elif pary.periodic:
-            convolution_mode = "periodic_y"
-        else:
-            convolution_mode = "same"
-
-        bins2D = convolve2D(histbins, Win, convolution_mode, largest_size=convolvesize, cache=cache)
-
-        if meanlikes:
-            bin2Dlikes = convolve2D(
-                finebinlikes, Win, convolution_mode, largest_size=convolvesize, cache=cache, cache_args=[2]
-            )
-            if mult_bias_correction_order:
-                ix = bin2Dlikes > 0
-                finebinlikes[ix] /= bin2Dlikes[ix]
-                likes2 = convolve2D(
-                    finebinlikes, Win, convolution_mode, largest_size=convolvesize, cache=cache, cache_args=[2]
-                )
-                likes2[ix] *= bin2Dlikes[ix]
-                bin2Dlikes = likes2
-            del finebinlikes
-            mx = 1e-4 * np.max(bins2D)
-            bin2Dlikes[bins2D > mx] /= bins2D[bins2D > mx]
-            bin2Dlikes[bins2D <= mx] = 0
-        else:
-            bin2Dlikes = None
-
-        bool_mask = None
-
-        if has_prior and boundary_correction_order >= 0 or mult_bias_correction_order or mask_function:
-            # Always pad by winw in both axes so that 'valid' convolution returns (ysize, xsize)
-            # Masks are only applied on non-periodic axes; periodic axes remain as ones.
-            prior_mask = np.ones((ysize + 2 * winw, xsize + 2 * winw))
-            if mask_function:
-                mask_function(
-                    xbinmin - winw * finewidthx,
-                    ybinmin - winw * finewidthy,
-                    finewidthx,
-                    finewidthy,
-                    prior_mask,
-                )
-                bool_mask = prior_mask[winw:-winw, winw:-winw] < 1e-8
-
-        if has_prior and boundary_correction_order >= 0 and not (parx.periodic and pary.periodic):
-            # Correct for edge effects; if only one axis is periodic still correct on the other axis
-            self._setEdgeMask2D(parx, pary, prior_mask, winw)
-            # Use 'valid' on the padded prior_mask so the result is (ysize, xsize)
-            # For periodic axes prior_mask is ones along that axis, so this is consistent
-            a00 = convolve2D(prior_mask, Win, "valid", largest_size=convolvesize, cache=cache)
-            ix = a00 * bins2D > np.max(bins2D) * 1e-8
-            a00 = a00[ix]
-            normed = bins2D[ix] / a00
-            if boundary_correction_order == 0:
-                # simple boundary correction by normalization
-                bins2D[ix] = normed
-            elif boundary_correction_order == 1:
-                # linear boundary correction
-                indexes = np.arange(-winw, winw + 1)
-                y = np.empty(Win.shape)
-                for i in range(Win.shape[0]):
-                    y[:, i] = indexes
-                winx = Win * indexes
-                winy = Win * y
-                a10 = convolve2D(prior_mask, winx, "valid", largest_size=convolvesize, cache=cache)[ix]
-                a01 = convolve2D(prior_mask, winy, "valid", largest_size=convolvesize, cache=cache)[ix]
-                a20 = convolve2D(
-                    prior_mask, winx * indexes, "valid", largest_size=convolvesize, cache=cache, cache_args=[1]
-                )[ix]
-                a02 = convolve2D(prior_mask, winy * y, "valid", largest_size=convolvesize, cache=cache, cache_args=[1])[
-                    ix
-                ]
-                a11 = convolve2D(
-                    prior_mask, winy * indexes, "valid", largest_size=convolvesize, cache=cache, cache_args=[1]
-                )[ix]
-                xP = convolve2D(histbins, winx, convolution_mode, largest_size=convolvesize, cache=cache)[ix]
-                yP = convolve2D(histbins, winy, convolution_mode, largest_size=convolvesize, cache=cache)[ix]
-                denom = a20 * a01**2 + a10**2 * a02 - a00 * a02 * a20 + a11**2 * a00 - 2 * a01 * a10 * a11
-                A = a11**2 - a02 * a20
-                Ax = a10 * a02 - a01 * a11
-                Ay = a01 * a20 - a10 * a11
-                corrected = (bins2D[ix] * A + xP * Ax + yP * Ay) / denom
-                bins2D[ix] = normed * np.exp(np.minimum(corrected / normed, 4) - 1)
-            else:
-                raise SettingError("unknown boundary_correction_order (expected 0 or 1)")
-
-        if mult_bias_correction_order and not (parx.periodic and pary.periodic):
-            # If only one axis is periodic still correct on the non-periodic edges
-            self._setAllEdgeMask2D(prior_mask, winw, periodic_x=parx.periodic, periodic_y=pary.periodic)
-            # Use 'valid' on the padded prior_mask so the result is (ysize, xsize)
-            a00 = convolve2D(prior_mask, Win, "valid", largest_size=convolvesize, cache=cache, cache_args=[2])
-            for _ in range(mult_bias_correction_order):
-                box = histbins.copy()
-                ix2 = bins2D > np.max(bins2D) * 1e-8
-                box[ix2] /= bins2D[ix2]
-                bins2D *= convolve2D(box, Win, convolution_mode, largest_size=convolvesize, cache=cache, cache_args=[2])
-                if mask_function:
-                    bins2D[~bool_mask] /= a00[~bool_mask]
-                else:
-                    bins2D /= a00
-
-        if mask_function:
-            bins2D[bool_mask] = 0
+        bins2D, bin2Dlikes, bool_mask = self._smooth2DBins(
+            histbins,
+            parx,
+            pary,
+            rx,
+            ry,
+            corr,
+            boundary_correction_order,
+            mult_bias_correction_order,
+            mask_function,
+            (xbinmin, ybinmin, finewidthx, finewidthy),
+            finebinlikes if meanlikes else None,
+        )
 
         x = np.linspace(xbinmin, xbinmax, xsize)
         y = np.linspace(ybinmin, ybinmax, ysize)
