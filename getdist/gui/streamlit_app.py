@@ -1,4 +1,3 @@
-import ast
 import copy
 import json
 import logging
@@ -15,6 +14,7 @@ import streamlit as st
 import getdist
 from getdist import IniFile, plots
 from getdist.chain_grid import ChainDirGrid, get_chain_root_files
+from getdist.gui.plot_settings import parse_plot_settings
 
 # The app will look for a default_chains directory in the following locations:
 # 1. The directory containing this file
@@ -185,6 +185,7 @@ st.session_state.setdefault("plot_type", "1D Density")
 st.session_state.setdefault("x_params", [])
 st.session_state.setdefault("y_params", [])
 st.session_state.setdefault("plot_settings", default_plot_settings)
+st.session_state.setdefault("custom_plot_settings", {})
 st.session_state.setdefault("current_plot", None)
 st.session_state.setdefault("force_replot", False)
 st.session_state.setdefault("plot_module", "getdist.plots")
@@ -301,6 +302,8 @@ def get_plotter(chain_dir=None):
     st.session_state.plotter = plots.get_subplot_plotter(
         chain_dir=chain_dirs, analysis_settings=st.session_state.current_settings
     )
+    # Store before any settings are changed for a specific plot
+    st.session_state.default_plot_settings = copy.copy(st.session_state.plotter.settings)
     return st.session_state.plotter
 
 
@@ -633,7 +636,11 @@ def show_pca(rootname=None):
             return
 
         # Get PCA for selected parameters
-        pca_text = samples.PCA(st.session_state.x_params)
+        params = [p for p in st.session_state.x_params if samples.paramNames.parWithName(p)]
+        if len(params) < 2:
+            st.error(f"{rootname} has fewer than two of the selected parameters")
+            return
+        pca_text = samples.PCA(params)
         if not pca_text:
             st.error(f"Failed to perform PCA for {rootname}")
             return
@@ -657,7 +664,7 @@ def show_pca(rootname=None):
                 values = re.findall(r"([\-\d\.]+)", line)[1:]
                 eigenvectors.append([float(v) for v in values])
 
-        return rootname, (eigenvalues, eigenvectors, pca_text)
+        return rootname, params, (eigenvalues, eigenvectors, pca_text)
     except Exception as e:
         st.error(f"Error performing PCA: {e!s}")
         return None
@@ -767,6 +774,8 @@ def reset_analysis_settings():
 def reset_plot_options():
     """Reset plot options to defaults"""
     st.session_state.plot_settings = default_plot_settings.copy()
+    st.session_state.custom_plot_settings = {}
+    st.session_state.show_plot_options = False
     st.success("Plot options reset to defaults")
 
 
@@ -907,6 +916,7 @@ def generate_plot():
     if not plotter:
         logging.error("Failed to get plotter for plot generation")
         return None, None
+    plotter.settings.__dict__.update(st.session_state.custom_plot_settings)
 
     # Set default figure size based on plot type - similar to Qt implementation
     # In Qt, this is based on widget dimensions, but in Streamlit we need to use reasonable defaults
@@ -951,6 +961,8 @@ def generate_plot():
     else:
         script_lines += [f"g=plots.{plot_func}chain_dir={chain_dirs})"]
 
+    for key, value in st.session_state.custom_plot_settings.items():
+        script_lines.append(f"g.settings.{key} = {value!r}")
     script_lines.append("")
 
     # Add roots - use the exact same format as in original mainwindow.py
@@ -1063,7 +1075,8 @@ def generate_plot():
         elif color_by and color_by != "None":
             # Generate 3D scatter plot script - match original format exactly
             triplet = f"['{st.session_state.x_params[0]}', '{st.session_state.y_params[0]}', '{color_by}']"
-            script_lines.append("g.settings.scatter_size = 6")
+            if "scatter_size" not in st.session_state.custom_plot_settings:
+                script_lines.append("g.settings.scatter_size = 6")
             script_lines.append("g.make_figure()")
             script_lines.append(f"g.plot_3d(roots, {triplet})")
         else:
@@ -1192,7 +1205,8 @@ def generate_plot():
                 logging.info(f"Creating 3D scatter plot colored by {color_by}")
                 # Use plot_3d to match the original mainwindow.py behavior
                 # Set scatter size to match original
-                plotter.settings.scatter_size = 6
+                if "scatter_size" not in st.session_state.custom_plot_settings:
+                    plotter.settings.scatter_size = 6
                 # Make figure first as in the original
                 plotter.make_figure()
                 # Create the parameter triplet as in the original
@@ -1783,7 +1797,7 @@ def main():
 
             result = show_pca(selected_chain)
             if result:
-                rootname, pca_result = result
+                rootname, param_names, pca_result = result
                 st.subheader(f"PCA for: {rootname}")
 
                 # Display PCA results
@@ -1791,7 +1805,6 @@ def main():
 
                 # Unpack the PCA result
                 eigenvalues, eigenvectors, full_pca_text = pca_result
-                param_names = st.session_state.x_params
 
                 # Option to show full PCA text output
                 if st.checkbox("Show full PCA output", value=False):
@@ -2158,11 +2171,6 @@ def main():
         with st.expander("Plot Settings", expanded=True):
             # Create a form for plot options
             with st.form("plot_options_form"):
-                # Get the default plot settings from the plotter
-                if not hasattr(st.session_state, "default_plot_settings") and st.session_state.plotter:
-                    st.session_state.default_plot_settings = copy.copy(st.session_state.plotter.settings)
-                    st.session_state.custom_plot_settings = {}
-
                 # Get plot settings documentation
                 if hasattr(st.session_state, "default_plot_settings"):
                     settings = st.session_state.default_plot_settings
@@ -2286,36 +2294,9 @@ def main():
                     # Submit button
                     submitted = st.form_submit_button("Update")
                     if submitted:
-                        # Process settings
-                        deleted = []
+                        # Invalid values leave the previous settings unchanged
                         try:
-                            st.session_state.custom_plot_settings = {}
-                            for key, value in settings_dict.items():
-                                if hasattr(settings, key):
-                                    current = getattr(settings, key)
-                                    if str(current) != value and len(value):
-                                        if isinstance(current, str):
-                                            st.session_state.custom_plot_settings[key] = value
-                                        else:
-                                            try:
-                                                st.session_state.custom_plot_settings[key] = ast.literal_eval(value)
-                                            except Exception:
-                                                # calculations are not evaluated, so only keep text where it is valid
-                                                if key in ("prob_label", "param_names_for_labels") or (
-                                                    current is not None and re.match(r"^[\w]+$", value)
-                                                ):
-                                                    st.session_state.custom_plot_settings[key] = value
-                                                else:
-                                                    raise ValueError(f"Invalid value for {key}: {value}")
-                                    else:
-                                        deleted.append(key)
-                                        st.session_state.custom_plot_settings.pop(key, None)
-
-                            # Update plot settings
-                            st.session_state.plot_settings = {}
-                            for key, value in st.session_state.custom_plot_settings.items():
-                                st.session_state.plot_settings[key] = value
-
+                            st.session_state.custom_plot_settings = parse_plot_settings(settings_dict, settings)
                             st.success("Plot settings updated")
                         except Exception as e:
                             st.error(f"Error updating plot settings: {e!s}")
