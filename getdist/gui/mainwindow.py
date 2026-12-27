@@ -71,6 +71,7 @@ from PySide6.QtWidgets import (
 import getdist
 from getdist import IniFile, chains, plots
 from getdist.chain_grid import ChainDirGrid, file_root_to_root, get_chain_root_files, load_supported_grid
+from getdist.gui.plot_settings import parse_plot_settings
 from getdist.gui.syntax_highlight import PythonHighlighter
 from getdist.mcsamples import ParamError, SettingError
 
@@ -847,6 +848,13 @@ class MainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
             self.showMessage()
 
+    def _paramsInSamples(self, samples, pars):
+        # Names in samples of the given parameters, skipping any it does not have
+        # Add renames to match parameter across samples
+        renames = self.paramNames.getRenames(keep_empty=True)
+        pars = [samples.paramNames.parWithName(p, renames=renames) for p in pars]
+        return [p.name for p in pars if p is not None]
+
     def showPCA(self):
         """
         Callback for action 'Show PCA'.
@@ -861,6 +869,9 @@ class MainWindow(QMainWindow):
                 pars += self.getYParams()
             if len(pars) < 2:
                 raise GuiSelectionError("Select two or more parameters first")
+            pars = self._paramsInSamples(samples, pars)
+            if len(pars) < 2:
+                raise GuiSelectionError(f"{rootname} has fewer than two of the selected parameters")
             self.showMessage("Calculating PCA....")
             PCA = samples.PCA(pars)
             dlg = DialogPCA(self, PCA, rootname)
@@ -903,11 +914,7 @@ class MainWindow(QMainWindow):
                 pars = self.getXParams(fulllist=True)
             if len(pars) < 1:
                 raise GuiSelectionError("Select one or more parameters first")
-            # Add renames to match parameter across samples
-            renames = self.paramNames.getRenames(keep_empty=True)
-            # Skip parameters that are not in the highlighted chain
-            pars = [samples.paramNames.parWithName(p, renames=renames) for p in pars]
-            pars = [p.name for p in pars if p is not None]
+            pars = self._paramsInSamples(samples, pars)
             if not pars:
                 raise GuiSelectionError(f"{rootname} does not have any of the selected parameters")
             self.showMessage("Generating table....")
@@ -1028,30 +1035,14 @@ class MainWindow(QMainWindow):
             self.settingDlg = None
 
     def plotSettingsChanged(self, vals):
-        deleted = []
         try:
-            settings = self.default_plot_settings
-            self.custom_plot_settings = {}
-            for key, value in vals.items():
-                current = getattr(settings, key)
-                if str(current) != value and len(value):
-                    if isinstance(current, str):
-                        self.custom_plot_settings[key] = value
-                    else:
-                        try:
-                            self.custom_plot_settings[key] = eval(value)
-                        except:
-                            import re
-
-                            if current is None or re.match(r"^[\w]+$", value):
-                                self.custom_plot_settings[key] = value
-                            else:
-                                raise
-                else:
-                    deleted.append(key)
-                    self.custom_plot_settings.pop(key, None)
-        except Exception as e:
-            self.errorReport(e, caption="Plot settings")
+            # expressions are allowed, as in the script tab
+            custom = parse_plot_settings(vals, self.default_plot_settings, lambda text: eval(text, globals()))
+        except ValueError as e:
+            self.warning("Plot settings", str(e))
+            return
+        self.custom_plot_settings = custom
+        deleted = [key for key in vals if key not in custom]
         if self.tabWidget.currentIndex() == 0:
             self.plotData()
         else:
@@ -1627,7 +1618,11 @@ class MainWindow(QMainWindow):
 
     def closePlots(self):
         if self.plotter.fig is not None:
-            self.plotter.fig.clf()
+            try:
+                self.plotter.fig.clf()
+            except Exception as e:
+                # figure may be incomplete after an error, which should not prevent making new plots
+                logging.debug("Error clearing figure: %s", e)
         plt.close("all")
 
     def plotData(self):
@@ -1788,7 +1783,8 @@ class MainWindow(QMainWindow):
                     logging.debug(f"4d plot with params = {params!s}")
                     script += f"params = {params!s}\n"
                     setSizeForN(1, 1)
-                    colors = [c[-1] for c in self.plotter.settings.line_styles[: len(roots) - 1]]
+                    colors = [self.plotter._get_default_ls(i)[1] for i in range(len(roots) - 1)]
+                    colors = [c if isinstance(c, str) else matplotlib.colors.to_hex(c) for c in colors]
                     self.plotter.plot_4d(
                         roots,
                         params,
@@ -1875,8 +1871,10 @@ class MainWindow(QMainWindow):
                         actionText = "3D plot"
                         triplets = ["['{}', '{}', '{}']".format(*tuple(trip)) for trip in sets]
                         if len(sets) == 1:
+                            if "scatter_size" not in self.custom_plot_settings:
+                                script += "g.settings.scatter_size = 6\n"
+                                self.plotter.settings.scatter_size = 6
                             script += f"g.plot_3d(roots, {triplets[0]})\n"
-                            self.plotter.settings.scatter_size = 6
                             self.plotter.make_figure()
                             self.plotter.plot_3d(roots, sets[0])
                         else:
@@ -2370,6 +2368,7 @@ class DialogSettings(QDialog):
             irow = len(items) + i
             self.table.setItem(irow, 0, item)
             item = QTableWidgetItem("")
+            item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
             self.table.setItem(irow, 1, item)
 
         self.table.horizontalHeader().setStretchLastSection(True)

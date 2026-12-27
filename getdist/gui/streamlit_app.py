@@ -1,4 +1,3 @@
-import ast
 import copy
 import json
 import logging
@@ -11,10 +10,12 @@ from io import BytesIO
 
 import matplotlib.pyplot as plt
 import streamlit as st
+from matplotlib.colors import to_hex
 
 import getdist
 from getdist import IniFile, plots
 from getdist.chain_grid import ChainDirGrid, get_chain_root_files
+from getdist.gui.plot_settings import parse_plot_settings
 
 # The app will look for a default_chains directory in the following locations:
 # 1. The directory containing this file
@@ -185,7 +186,9 @@ st.session_state.setdefault("plot_type", "1D Density")
 st.session_state.setdefault("x_params", [])
 st.session_state.setdefault("y_params", [])
 st.session_state.setdefault("plot_settings", default_plot_settings)
+st.session_state.setdefault("custom_plot_settings", {})
 st.session_state.setdefault("current_plot", None)
+st.session_state.setdefault("plot_error", None)
 st.session_state.setdefault("force_replot", False)
 st.session_state.setdefault("plot_module", "getdist.plots")
 st.session_state.setdefault("script_plot_module", "getdist.plots")
@@ -301,6 +304,8 @@ def get_plotter(chain_dir=None):
     st.session_state.plotter = plots.get_subplot_plotter(
         chain_dir=chain_dirs, analysis_settings=st.session_state.current_settings
     )
+    # Store before any settings are changed for a specific plot
+    st.session_state.default_plot_settings = copy.copy(st.session_state.plotter.settings)
     return st.session_state.plotter
 
 
@@ -633,7 +638,14 @@ def show_pca(rootname=None):
             return
 
         # Get PCA for selected parameters
-        pca_text = samples.PCA(st.session_state.x_params)
+        names = st.session_state.param_names
+        renames = names.getRenames(keep_empty=True) if names else None
+        params = [samples.paramNames.parWithName(p, renames=renames) for p in st.session_state.x_params]
+        params = [p.name for p in params if p is not None]
+        if len(params) < 2:
+            st.error(f"{rootname} has fewer than two of the selected parameters")
+            return
+        pca_text = samples.PCA(params)
         if not pca_text:
             st.error(f"Failed to perform PCA for {rootname}")
             return
@@ -657,7 +669,7 @@ def show_pca(rootname=None):
                 values = re.findall(r"([\-\d\.]+)", line)[1:]
                 eigenvectors.append([float(v) for v in values])
 
-        return rootname, (eigenvalues, eigenvectors, pca_text)
+        return rootname, params, (eigenvalues, eigenvectors, pca_text)
     except Exception as e:
         st.error(f"Error performing PCA: {e!s}")
         return None
@@ -676,6 +688,7 @@ def reload_files():
     st.session_state.x_params = []
     st.session_state.y_params = []
     st.session_state.current_plot = None
+    st.session_state.plot_error = None
     st.session_state.current_script = ""
     st.session_state.root_infos = {}
 
@@ -767,6 +780,8 @@ def reset_analysis_settings():
 def reset_plot_options():
     """Reset plot options to defaults"""
     st.session_state.plot_settings = default_plot_settings.copy()
+    st.session_state.custom_plot_settings = {}
+    st.session_state.show_plot_options = False
     st.success("Plot options reset to defaults")
 
 
@@ -882,6 +897,26 @@ def export_plot(format_type):
         return None, None
 
 
+def plot_context():
+    """Description of what is being plotted, to check if an error is still relevant"""
+    state = st.session_state
+    return repr(
+        (
+            state.chain_dir,
+            state.selected_roots,
+            state.x_params,
+            state.y_params,
+            state.plot_type,
+            state.custom_plot_settings,
+        )
+    )
+
+
+def set_plot_error(message):
+    """Keep error in the session state, so it is still shown after the page is updated"""
+    st.session_state.plot_error = (message, plot_context())
+
+
 def generate_plot():
     """Generate a plot based on current selections"""
     logging.info("Starting plot generation")
@@ -898,6 +933,8 @@ def generate_plot():
         f"Generating plot with roots: {st.session_state.selected_roots} and params: {st.session_state.x_params}"
     )
 
+    st.session_state.plot_error = None
+
     # Properly close all existing figures to prevent overlapping plots
     plt.close("all")
     plt.clf()
@@ -907,6 +944,7 @@ def generate_plot():
     if not plotter:
         logging.error("Failed to get plotter for plot generation")
         return None, None
+    plotter.settings.__dict__.update(st.session_state.custom_plot_settings)
 
     # Set default figure size based on plot type - similar to Qt implementation
     # In Qt, this is based on widget dimensions, but in Streamlit we need to use reasonable defaults
@@ -951,6 +989,8 @@ def generate_plot():
     else:
         script_lines += [f"g=plots.{plot_func}chain_dir={chain_dirs})"]
 
+    for key, value in st.session_state.custom_plot_settings.items():
+        script_lines.append(f"g.settings.{key} = {value!r}")
     script_lines.append("")
 
     # Add roots - use the exact same format as in original mainwindow.py
@@ -970,11 +1010,12 @@ def generate_plot():
             return None, "# Error: No X parameters selected for 1D plot"
         # 1D plot
         params_str = ", ".join([f"'{param}'" for param in st.session_state.x_params])
-        normalized = st.session_state.plot_settings.get("normalized", False)
+        # if not selected, use the plot setting
+        normalized = st.session_state.plot_settings.get("normalized", False) or None
 
         # Format exactly like original mainwindow.py
         script_lines.append(f"params=[{params_str}]")
-        script_lines.append("g.plots_1d(roots, params=params)")
+        script_lines.append(f"g.plots_1d(roots, params=params{', normalized=True' if normalized else ''})")
 
         try:
             logging.info("Using existing plotter for 1D plot")
@@ -1006,7 +1047,8 @@ def generate_plot():
             logging.info("Successfully generated 1D plot")
         except Exception as e:
             logging.exception("Error generating 1D plot")
-            st.error(f"Error generating 1D plot: {e!s}")
+            set_plot_error(f"Error generating 1D plot: {e!s}")
+            return None, None
 
     elif st.session_state.plot_type == "2D Contour":
         # Check if we have both X and Y parameters
@@ -1052,7 +1094,9 @@ def generate_plot():
 
             # Add colors for multiple chains - match original format exactly
             if len(st.session_state.selected_roots) > 1:
-                script_lines.append("colors = [c[-1] for c in g.settings.line_styles[:len(roots) - 1]]")
+                colors = [plotter._get_default_ls(i)[1] for i in range(len(st.session_state.selected_roots) - 1)]
+                colors = [c if isinstance(c, str) else to_hex(c) for c in colors]
+                script_lines.append(f"colors = {colors}")
                 shadow_str = ", shadow_color=True" if shadows else ""
                 script_lines.append(
                     f"g.plot_4d(roots, params, color_bar=True{'' if len(st.session_state.selected_roots) == 1 else ', compare_colors=colors'}{shadow_str})"
@@ -1063,7 +1107,8 @@ def generate_plot():
         elif color_by and color_by != "None":
             # Generate 3D scatter plot script - match original format exactly
             triplet = f"['{st.session_state.x_params[0]}', '{st.session_state.y_params[0]}', '{color_by}']"
-            script_lines.append("g.settings.scatter_size = 6")
+            if "scatter_size" not in st.session_state.custom_plot_settings:
+                script_lines.append("g.settings.scatter_size = 6")
             script_lines.append("g.make_figure()")
             script_lines.append(f"g.plot_3d(roots, {triplet})")
         else:
@@ -1177,7 +1222,6 @@ def generate_plot():
 
                 # Set up colors for multiple chains
                 if len(st.session_state.selected_roots) > 1:
-                    colors = [c[-1] for c in plotter.settings.line_styles[: len(st.session_state.selected_roots) - 1]]
                     plotter.plot_4d(
                         st.session_state.selected_roots,
                         params,
@@ -1192,7 +1236,8 @@ def generate_plot():
                 logging.info(f"Creating 3D scatter plot colored by {color_by}")
                 # Use plot_3d to match the original mainwindow.py behavior
                 # Set scatter size to match original
-                plotter.settings.scatter_size = 6
+                if "scatter_size" not in st.session_state.custom_plot_settings:
+                    plotter.settings.scatter_size = 6
                 # Make figure first as in the original
                 plotter.make_figure()
                 # Create the parameter triplet as in the original
@@ -1261,7 +1306,8 @@ def generate_plot():
             logging.info("Successfully generated 2D plot")
         except Exception as e:
             logging.exception("Error generating 2D plot")
-            st.error(f"Error generating 2D plot: {e!s}")
+            set_plot_error(f"Error generating 2D plot: {e!s}")
+            return None, None
 
     elif st.session_state.plot_type == "Triangle" and st.session_state.x_params:
         # Check if we have enough parameters for a triangle plot
@@ -1272,6 +1318,7 @@ def generate_plot():
         # Triangle plot
         filled = st.session_state.plot_settings.get("filled", True)
         show_1d = st.session_state.plot_settings.get("show_1d", True)
+        title_limit = (plotter.settings.title_limit or True) if show_1d else None
         params_str = ", ".join([f"'{param}'" for param in st.session_state.x_params])
 
         # Get color_by parameter if set
@@ -1286,7 +1333,7 @@ def generate_plot():
             + (f", plot_3d_with_param='{color_by}'" if color_by and color_by != "None" else "")
             + (", shaded=True" if st.session_state.plot_settings.get("shaded", False) else "")
             + (f", no_1d_plots={not show_1d}" if not show_1d else "")
-            + (f", title_limit={show_1d}" if show_1d else "")
+            + (f", title_limit={title_limit}" if show_1d else "")
             + ")"
         )
 
@@ -1319,13 +1366,14 @@ def generate_plot():
                 filled=filled,
                 shaded=shaded,
                 no_1d_plots=not show_1d,
-                title_limit=show_1d,
+                title_limit=title_limit,
             )
 
             logging.info("Successfully generated triangle plot")
         except Exception as e:
             logging.exception("Error generating triangle plot")
-            st.error(f"Error generating triangle plot: {e!s}")
+            set_plot_error(f"Error generating triangle plot: {e!s}")
+            return None, None
 
     script = "\n".join(script_lines)
 
@@ -1346,7 +1394,8 @@ def generate_plot():
             return image_bytes, script
         except Exception as e:
             logging.exception("Error saving plot to memory")
-            st.error(f"Error saving plot: {e!s}")
+            set_plot_error(f"Error saving plot: {e!s}")
+            return None, None
     else:
         logging.warning("No figure was generated")
 
@@ -1783,7 +1832,7 @@ def main():
 
             result = show_pca(selected_chain)
             if result:
-                rootname, pca_result = result
+                rootname, param_names, pca_result = result
                 st.subheader(f"PCA for: {rootname}")
 
                 # Display PCA results
@@ -1791,7 +1840,6 @@ def main():
 
                 # Unpack the PCA result
                 eigenvalues, eigenvectors, full_pca_text = pca_result
-                param_names = st.session_state.x_params
 
                 # Option to show full PCA text output
                 if st.checkbox("Show full PCA output", value=False):
@@ -2158,11 +2206,6 @@ def main():
         with st.expander("Plot Settings", expanded=True):
             # Create a form for plot options
             with st.form("plot_options_form"):
-                # Get the default plot settings from the plotter
-                if not hasattr(st.session_state, "default_plot_settings") and st.session_state.plotter:
-                    st.session_state.default_plot_settings = copy.copy(st.session_state.plotter.settings)
-                    st.session_state.custom_plot_settings = {}
-
                 # Get plot settings documentation
                 if hasattr(st.session_state, "default_plot_settings"):
                     settings = st.session_state.default_plot_settings
@@ -2214,7 +2257,7 @@ def main():
 
                                 # Convert to string for display
                                 if current_value is None:
-                                    value_str = ""
+                                    value_str = "" if getattr(settings, par, None) is None else "None"
                                 elif isinstance(current_value, bool):
                                     value_str = str(current_value)
                                 else:
@@ -2255,7 +2298,7 @@ def main():
 
                                 # Convert to string for display
                                 if current_value is None:
-                                    value_str = ""
+                                    value_str = "" if getattr(settings, par, None) is None else "None"
                                 elif isinstance(current_value, bool):
                                     value_str = str(current_value)
                                 else:
@@ -2286,36 +2329,9 @@ def main():
                     # Submit button
                     submitted = st.form_submit_button("Update")
                     if submitted:
-                        # Process settings
-                        deleted = []
+                        # Invalid values leave the previous settings unchanged
                         try:
-                            st.session_state.custom_plot_settings = {}
-                            for key, value in settings_dict.items():
-                                if hasattr(settings, key):
-                                    current = getattr(settings, key)
-                                    if str(current) != value and len(value):
-                                        if isinstance(current, str):
-                                            st.session_state.custom_plot_settings[key] = value
-                                        else:
-                                            try:
-                                                st.session_state.custom_plot_settings[key] = ast.literal_eval(value)
-                                            except Exception:
-                                                # calculations are not evaluated, so only keep text where it is valid
-                                                if key in ("prob_label", "param_names_for_labels") or (
-                                                    current is not None and re.match(r"^[\w]+$", value)
-                                                ):
-                                                    st.session_state.custom_plot_settings[key] = value
-                                                else:
-                                                    raise ValueError(f"Invalid value for {key}: {value}")
-                                    else:
-                                        deleted.append(key)
-                                        st.session_state.custom_plot_settings.pop(key, None)
-
-                            # Update plot settings
-                            st.session_state.plot_settings = {}
-                            for key, value in st.session_state.custom_plot_settings.items():
-                                st.session_state.plot_settings[key] = value
-
+                            st.session_state.custom_plot_settings = parse_plot_settings(settings_dict, settings)
                             st.success("Plot settings updated")
                         except Exception as e:
                             st.error(f"Error updating plot settings: {e!s}")
@@ -3112,9 +3128,9 @@ def main():
                     image_bytes, script = generate_plot()
                     if image_bytes:
                         st.session_state.current_plot = image_bytes
+                        st.success("Plot updated with new settings!")
                     if script:
                         st.session_state.current_script = script
-                    st.success("Plot updated with new settings!")
 
         # Plot tab
         with tab1:
@@ -3142,9 +3158,10 @@ def main():
                         st.session_state.current_plot = image_bytes
                         if script:
                             st.session_state.current_script = script
+                        st.success("Plot updated with new settings!")
 
-                    st.success("Plot updated with new settings!")
-
+            if st.session_state.plot_error and st.session_state.plot_error[1] == plot_context():
+                st.error(st.session_state.plot_error[0])
             if st.session_state.current_plot:
                 st.image(st.session_state.current_plot)
             else:

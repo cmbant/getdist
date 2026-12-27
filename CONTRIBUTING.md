@@ -24,13 +24,13 @@ Thank you for your interest in contributing to GetDist! This guide will help you
    Using uv (recommended):
 
    ```bash
-   uv pip install -e ".[dev]"
+   uv pip install -e . --group dev
    ```
 
-   Using pip:
+   Using pip (version 25.1 or later):
 
    ```bash
-   pip install -e ".[dev]"
+   pip install -e . --group dev
    ```
 
    This installs GetDist in editable mode along with development tools including:
@@ -50,7 +50,7 @@ For specific development tasks, you may need additional dependencies:
 - **GUI development:** `uv pip install -e ".[GUI]"` (adds PySide6)
 - **Streamlit GUI:** `uv pip install -e ".[StreamlitGUI]"` (adds Streamlit)
 - **Documentation:** `uv pip install -e ".[docs]"` (adds Sphinx and related tools)
-- **All dependencies:** `uv pip install -e ".[dev,GUI,StreamlitGUI,docs]"`
+- **All dependencies:** `uv pip install -e ".[GUI,StreamlitGUI,docs]" --group dev`
 
 ## Code Standards
 

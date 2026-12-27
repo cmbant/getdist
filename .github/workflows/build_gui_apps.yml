@@ -30,22 +30,22 @@ jobs:
       'mac' || github.event.inputs.platform == null
     strategy:
       matrix:
-        os: [macos-15-intel, macos-14]
+        os: [macos-15-intel, macos-15]
         include:
           - os: macos-15-intel
             arch: intel
-          - os: macos-14
+          - os: macos-15
             arch: arm
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -99,7 +99,7 @@ jobs:
           ./scripts/create_mac_dmg.sh "dist/GetDist_GUI.app" "dist/GetDist-GUI-${{ matrix.arch }}.dmg"
 
       - name: Upload DMG
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: GetDist-GUI-DMG-${{ matrix.arch }}
           path: dist/GetDist-GUI-${{ matrix.arch }}.dmg
@@ -113,13 +113,13 @@ jobs:
       id-token: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -182,7 +182,7 @@ jobs:
           python ./scripts/sign_windows_app.py --dir $msiFile
 
       - name: Upload Artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: GetDist-GUI-Windows
           path: dist/GetDist-GUI-*.msi
@@ -194,19 +194,19 @@ jobs:
 
     steps:
       - name: Download Mac Intel Artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: GetDist-GUI-DMG-intel
           path: artifacts/mac/intel
 
       - name: Download Mac ARM Artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: GetDist-GUI-DMG-arm
           path: artifacts/mac/arm
 
       - name: Download Windows Artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: GetDist-GUI-Windows
           path: artifacts/windows
@@ -217,7 +217,7 @@ jobs:
           find artifacts -type f | sort
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             artifacts/mac/intel/GetDist-GUI-intel.dmg

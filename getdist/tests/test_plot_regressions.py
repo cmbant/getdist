@@ -12,8 +12,52 @@ import numpy as np
 from mpl_toolkits.mplot3d import proj3d
 
 from getdist import plots
+from getdist.gui.plot_settings import parse_plot_settings
 from getdist.mcsamples import MCSamples
 from getdist.paramnames import ParamNamesError
+
+
+class PlotSettingsTest(unittest.TestCase):
+    def test_parse(self):
+        defaults = plots.GetDistPlotSettings()
+        unchanged = {key: str(value) for key, value in vars(defaults).items()}
+        self.assertEqual(parse_plot_settings(unchanged, defaults), {})
+        self.assertEqual(parse_plot_settings({"linewidth": "", "not_a_setting": ""}, defaults), {})
+        for key, text, value in [
+            ("linewidth", "2.5", 2.5),
+            ("colorbar_label_rotation", "-45", -45),
+            ("subplot_size_ratio", "0.5", 0.5),
+            ("scaling_max_axis_size", "None", None),
+            ("axes_fontsize", "large", "large"),
+            ("axis_tick_x_rotation", "auto", "auto"),
+            ("line_labels", "False", False),
+            ("solid_colors", "['k', ('r', 'b')]", ["k", ("r", "b")]),
+            ("line_styles", "tab10", "tab10"),
+            ("prob_label", "$P/P_{max}$", "$P/P_{max}$"),
+            ("legend_loc", "upper left", "upper left"),
+            ("plot_args", "{'color': 'r'}", {"color": "r"}),
+        ]:
+            self.assertEqual(parse_plot_settings({key: text}, defaults), {key: value})
+        for key, text in [
+            ("linewidth", "abc"),
+            ("linewidth", "1/2"),
+            ("linewidth", "[1, 2]"),
+            ("axes_fontsize", "big"),
+            ("axis_tick_x_rotation", "vertical"),
+            ("axis_tick_x_rotation", "None"),
+            ("colorbar_tick_rotation", "auto"),
+            ("subplot_size_ratio", "1/2"),
+            ("fig_width_inch", "'4'"),
+            ("solid_colors", "['k']*3"),
+            ("plot_args", "dict(color='r')"),
+            ("not_a_setting", "1"),
+        ]:
+            with self.assertRaises(ValueError):
+                parse_plot_settings({"legend_fontsize": "10", key: text}, defaults)
+        self.assertEqual(parse_plot_settings({"linewidth": "1/2"}, defaults, eval), {"linewidth": 0.5})
+        for text in ["1/0", "len"]:
+            with self.assertRaises(ValueError):
+                parse_plot_settings({"linewidth": text}, defaults, eval)
 
 
 class PlotRegressionTest(unittest.TestCase):
