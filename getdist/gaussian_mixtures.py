@@ -52,8 +52,8 @@ class MixtureND:
         self.label = label
         self.total_mean = np.atleast_1d(np.dot(self.weights, self.means))
         self.total_cov = np.zeros((self.dim, self.dim))
-        for mean, cov, weight, totmean in zip(self.means, self.covs, self.weights, self.total_mean):
-            self.total_cov += weight * (cov + np.outer(mean - totmean, mean - totmean))
+        for mean, cov, weight in zip(self.means, self.covs, self.weights):
+            self.total_cov += weight * (cov + np.outer(mean - self.total_mean, mean - self.total_mean))
 
     def sim(self, size, random_state=None):
         """
@@ -199,7 +199,7 @@ class MixtureND:
             self.checkNoLimits([index])
         mn, mx = self.autoRanges(sigma_max)[index]
         x = np.linspace(mn, mx, num_points)
-        like = self.pdf_marged(index, x)
+        like = self.pdf_marged(index, x, no_limit_marge=no_limit_marge)
         return Density1D(x, like)
 
     def density2D(self, params=None, num_points=1024, xmin=None, xmax=None, ymin=None, ymax=None, sigma_max=5):
@@ -292,29 +292,24 @@ class MixtureND:
             raise ValueError("conditionalMixture must leave at least one non-fixed parameter")
         new_means = []
         new_covs = []
-        new_weights = []
-        for mean, cov, invcov, weight in zip(self.means, self.covs, self.invcovs, self.weights):
+        log_densities = []
+        for mean, cov, invcov in zip(self.means, self.covs, self.invcovs):
             deltas = np.asarray(fixed_param_values) - mean[fixed_params]
             new_cov = np.linalg.inv(invcov[np.ix_(keep_params, keep_params)])
             new_mean = mean[keep_params] - new_cov.dot(invcov[np.ix_(keep_params, fixed_params)].dot(deltas))
-            if len(self.weights) == 1 and False:
-                logw = 0
-            else:
-                logw = invcov[np.ix_(fixed_params, fixed_params)].dot(deltas).dot(deltas) + np.log(
-                    np.linalg.det(
-                        cov[np.ix_(fixed_params, fixed_params)]
-                        - cov[np.ix_(fixed_params, keep_params)].dot(
-                            np.linalg.inv(cov[np.ix_(keep_params, keep_params)]).dot(
-                                cov[np.ix_(keep_params, fixed_params)]
-                            )
-                        )
-                    )
-                )
-            new_weights.append(logw)
+            # log of the marginal density of the fixed parameters
+            fixed_cov = cov[np.ix_(fixed_params, fixed_params)]
+            log_densities.append(
+                -(np.linalg.solve(fixed_cov, deltas).dot(deltas) + np.linalg.slogdet(fixed_cov)[1]) / 2
+            )
             new_means.append(new_mean)
             new_covs.append(new_cov)
 
-        new_weights = np.exp(-(np.asarray(new_weights) - min(new_weights)) / 2)
+        log_densities = np.array(log_densities)
+        # leave out zero-weight components, which could set the scale and make all the others underflow
+        used = self.weights > 0
+        new_weights = np.zeros(len(self.weights))
+        new_weights[used] = self.weights[used] * np.exp(log_densities[used] - np.max(log_densities[used]))
         if self.names is not None:
             names = [self.names[i] for i in keep_params]
         else:
@@ -340,7 +335,7 @@ class MixtureND:
     def getLower(self, name):
         if self.lims is None:
             return None
-        return self.lims[self.names.index(name)][1]
+        return self.lims[self.names.index(name)][0]
 
 
 class Mixture2D(MixtureND):
