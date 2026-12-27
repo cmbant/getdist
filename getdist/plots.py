@@ -553,9 +553,10 @@ class MCSampleAnalysis(_BaseObject):
             dist_settings.update(self.ini.params)
             if settings:
                 dist_settings.update(settings)
+        samples = loadMCSamples(file_root, self.ini, job_item, settings=dist_settings)
         self.remove_root(root)
-        self.mcsamples[root] = loadMCSamples(file_root, self.ini, job_item, settings=dist_settings)
-        return self.mcsamples[root]
+        self.mcsamples[root] = samples
+        return samples
 
     def add_roots(self, roots):
         """
@@ -1112,7 +1113,8 @@ class GetDistPlotter(_BaseObject):
         ax = self.get_axes(ax)
         if density is None:
             param1, param2 = self.get_param_array(root, param_pair or [param1, param2])
-            ax.getdist_params = (param1, param2)
+            if getattr(ax, "getdist_params", None) is None:
+                ax.getdist_params = (param1, param2)
             if mask_function is not None:
                 samples = self.samples_for_root(root)
                 density = samples.get2DDensityGridData(
@@ -1981,13 +1983,7 @@ class GetDistPlotter(_BaseObject):
         if isinstance(params, str):
             return names.parsWithNames(params, error=True, renames=renames)
         else:
-            params = [
-                p
-                for param in params
-                for p in (
-                    names.getMatches(param) if isinstance(param, str) and ("*" in param or "?" in param) else [param]
-                )
-            ]
+            params = self._expand_globs(roots, params)
             is_param_info = [isinstance(param, ParamInfo) for param in params]
             error = [not a for a in is_param_info]
             # Add renames of given ParamInfo's to the renames dict
@@ -2021,6 +2017,28 @@ class GetDistPlotter(_BaseObject):
             for i, j in enumerate(not_names):
                 result[j] = extra_params[i]
             return result
+
+    def _expand_globs(self, roots, params):
+        # Expand patterns in list of parameters to matches from any of the roots, not repeating other parameters
+        def is_glob(param):
+            return isinstance(param, str) and ("*" in param or "?" in param)
+
+        if not any(is_glob(param) for param in params):
+            return params
+        used = {getattr(param, "name", param) for param in params if not is_glob(param)}
+        result = []
+        for param in params:
+            if is_glob(param):
+                for root in roots:
+                    names = root.paramNames if hasattr(root, "paramNames") else self.param_names_for_root(root)
+                    for match in names.getMatches(param):
+                        known_names = {match.name, *match.renames}
+                        if not known_names & used:
+                            used |= known_names
+                            result.append(match)
+            else:
+                result.append(param)
+        return result
 
     def _check_param(self, root, param, renames=None):
         """
@@ -2140,7 +2158,9 @@ class GetDistPlotter(_BaseObject):
                     if args:
                         args.pop("filled", None)
                         lines[i] = matplotlib.lines.Line2D([0, 1], [0, 1], **args)
-            lines = lines[line_offset:]
+            if len(lines) >= line_offset + len(legend_labels):
+                # otherwise contours were themselves added with an offset
+                lines = lines[line_offset:]
 
         args = kwargs.copy()
         args["ncol"] = legend_ncol
@@ -2381,15 +2401,17 @@ class GetDistPlotter(_BaseObject):
             share_y = self.settings.prob_label is not None and nparam > 1
         elif nx is None and len(params) < 6:
             nx = len(params)
+        normalized = kwargs.get("normalized")
+        if self.settings.norm_1d_density if normalized is None else normalized:
+            # different parameters have different scales
+            share_y = False
         plot_col, plot_row = self.make_figure(nparam, nx=nx, sharey=share_y)
         plot_roots = roots
         for i, param in enumerate(params):
             ax = self._subplot_number(
                 i,
                 pars=(param,),
-                sharey=None
-                if (i == 0 or not share_y or kwargs.get("normalized", self.settings.norm_1d_density))
-                else self.subplots[0, 0],
+                sharey=None if (i == 0 or not share_y) else self.subplots[0, 0],
             )
             if roots_per_param:
                 plot_roots = roots[i]
@@ -2547,7 +2569,8 @@ class GetDistPlotter(_BaseObject):
                         self.subplots[0, 0] = ax
                 else:
                     ax = self._subplot_number(0)
-        if pars is not None and ax is not None:
+        if pars is not None and ax is not None and getattr(ax, "getdist_params", None) is None:
+            # keep any existing names, since pars can be the names used by a later root
             ax.getdist_params = pars
         return ax
 

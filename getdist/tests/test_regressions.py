@@ -65,6 +65,20 @@ class SamplesTest(unittest.TestCase):
         samples.thin(5)
         self.assertEqual(sum(lengths(samples)), samples.numrows)
 
+        for remove, expected in [(0.1, [400, 500]), (600, [400])]:
+            samples = self.two_chains()
+            samples.removeBurn(remove)
+            self.assertEqual(lengths(samples), expected)
+            samples.filter(samples.samples[:, 0] > 0)
+            self.assertEqual(sum(lengths(samples)), samples.numrows)
+        # replacing samples, including automatically filtering small weights
+        samples = self.two_chains()
+        weights = np.ones(150)
+        weights[3] = 0
+        samples.setSamples(self.x[:150], weights)
+        self.assertEqual(samples.numrows, 149)
+        self.assertIsNone(samples.chain_offsets)
+
     def test_params_fixed_in_one_chain(self):
         stuck = self.x[:500].copy()
         stuck[:, 2] = 0.5
@@ -75,12 +89,16 @@ class SamplesTest(unittest.TestCase):
         samples = MCSamples(samples=[fixed[:500], fixed[500:]], names=self.names)
         self.assertEqual(samples.paramNames.list(), self.names[:2])
         self.assertEqual(samples.ranges.fixedValue("d"), 0.5)
+        fixed[500:, 2] = 1.5
+        samples = MCSamples(samples=[fixed[:500], fixed[500:]], names=self.names)
+        self.assertIn("---", samples.getConvergeTests())
 
     def test_statistics(self):
         samples = MCSamples(samples=self.x, weights=np.arange(1.0, 1001), names=self.names)
         np.testing.assert_allclose(samples.getCov(), np.cov(self.x.T, aweights=np.arange(1, 1001), ddof=0))
         where = self.x[:, 0] > 1
         np.testing.assert_allclose(samples.var([0, 1], where), [samples.var(0, where), samples.var(1, where)])
+        self.assertTrue(MCSamples(samples=self.x, settings={"use_effective_samples_2D": True}).use_effective_samples_2D)
         # a trend is one long correlation, not independent samples
         self.assertLess(WeightedSamples(samples=np.linspace(0, 1, 10000)).getEffectiveSamples(0), 20)
         # but should not over-smooth densities of independent samples that happen to be ordered
@@ -148,6 +166,12 @@ class SamplesTest(unittest.TestCase):
             loaded = loadMCSamples(root)
             self.assertEqual((loaded.smooth_scale_1D, loaded.ranges.getLower("a")), (-1, None))
             self.assertEqual(loadMCSamples(root, settings={"limits[a]": "-1 1"}).ranges.getLower("a"), -1)
+            try:
+                os.chdir(tmp)
+                loadMCSamples(os.path.join("a", "b", "chain"))
+            finally:
+                os.chdir(old)
+            self.assertEqual(loadMCSamples(root).root, root)
             loadMCSamples(root, no_cache=True)  # removes cache file
 
             thin_file = os.path.join(tmp, "thin.txt")
@@ -223,6 +247,8 @@ class InterfaceTest(unittest.TestCase):
     def test_yaml_is_safe(self):
         text = "a: !!python/object/apply:os.getpid []\nb: !!python/name:os.getpid\nc: !!python/tuple [1, 1e2]\n"
         self.assertEqual(yaml_load(text), {"a": None, "b": None, "c": (1, 100.0)})
+        text = "a: !!python/list [1, 2]\nb: !!python/dict {x: 1}\nc: !!python/float 2.5\nd: !!python/long 5\n"
+        self.assertEqual(yaml_load(text), {"a": [1, 2], "b": {"x": 1}, "c": 2.5, "d": 5})
 
     def test_cobaya(self):
         info = {

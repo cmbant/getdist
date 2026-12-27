@@ -1,5 +1,6 @@
 # JT 2017-19
 
+import logging
 import re
 
 try:
@@ -37,18 +38,24 @@ def yaml_load(text_stream, Loader=yaml.SafeLoader, file_name=None):
         list("-+0123456789."),
     )
 
-    # Ignore python objects, except simple containers and strings
-    def dummy_object_loader(_loader, _suffix, _node):
-        return None
+    # Ignore python objects, except for simple types
+    def dummy_object_loader(_loader, suffix, _node):
+        if not suffix.startswith("name:"):
+            logging.warning("Ignoring python object in yaml, using None: %s", suffix)
 
     ScientificLoader.add_multi_constructor("tag:yaml.org,2002:python/", dummy_object_loader)
-    ScientificLoader.add_constructor(
-        "tag:yaml.org,2002:python/tuple", lambda loader, node: tuple(loader.construct_sequence(node, deep=True))
-    )
-    for tag in ("str", "unicode"):
-        ScientificLoader.add_constructor(
-            "tag:yaml.org,2002:python/" + tag, lambda loader, node: loader.construct_scalar(node)
-        )
+    for tag, constructor in {
+        "tuple": lambda loader, node: tuple(loader.construct_sequence(node, deep=True)),
+        "list": lambda loader, node: loader.construct_sequence(node, deep=True),
+        "dict": lambda loader, node: loader.construct_mapping(node, deep=True),
+        "str": yaml.SafeLoader.construct_scalar,
+        "unicode": yaml.SafeLoader.construct_scalar,
+        "int": yaml.SafeLoader.construct_yaml_int,
+        "long": yaml.SafeLoader.construct_yaml_int,
+        "float": yaml.SafeLoader.construct_yaml_float,
+        "bool": yaml.SafeLoader.construct_yaml_bool,
+    }.items():
+        ScientificLoader.add_constructor("tag:yaml.org,2002:python/" + tag, constructor)
     try:
         return yaml.load(text_stream, ScientificLoader)
     # Redefining the general exception to give more user-friendly information

@@ -235,6 +235,7 @@ class WeightedSamples:
         self.precision = "%.8e"
         self.min_weight_ratio = min_weight_ratio
         self.files_are_chains = files_are_chains
+        ignore_rows = float(ignore_rows)
         if filename:
             cols = loadNumpyTxt(filename, skiprows=int(ignore_rows))
             if 0 < ignore_rows < 1:
@@ -1188,10 +1189,30 @@ class Chains(WeightedSamples):
         else:
             raise ValueError("chains are separated, makeSingle first or call filter on individual chains")
 
+    def setSamples(self, samples, weights=None, loglikes=None, min_weight_ratio=None):
+        super().setSamples(samples, weights, loglikes, min_weight_ratio)
+        if samples is not None and self.chain_offsets is not None and self.chain_offsets[-1] != self.numrows:
+            # replaced by samples not corresponding to the original chains
+            self.chain_offsets = None
+
+    def removeBurn(self, remove=0.3):
+        """
+        removes burn in from the start of the samples
+
+        :param remove: fraction of samples to remove, or if int >1, the number of sample rows to remove
+        """
+        if self.samples is not None:
+            self._updateChainOffsets(slice(int(remove) if remove >= 1 else round(self.numrows * remove), None))
+        super().removeBurn(remove)
+
     def _updateChainOffsets(self, where):
         # update chain_offsets to be able to correctly split back into separate chains if needed after
         # keeping samples selected by where (boolean array or indices)
         if self.chain_offsets is None:
+            return
+        if self.chain_offsets[-1] != len(self.samples):
+            # samples have been replaced
+            self.chain_offsets = None
             return
         rows = np.arange(self.chain_offsets[-1])[where]
         if np.all(rows[1:] >= rows[:-1]):
@@ -1401,6 +1422,7 @@ class Chains(WeightedSamples):
         :return: True if loaded successfully, False if none loaded
         """
         self.chains = []
+        self.chain_offsets = None
         self.samples = None
         self.weights = None
         self.loglikes = None
@@ -1543,6 +1565,9 @@ class Chains(WeightedSamples):
             raise WeightedSampleError("Samples were not combined from separate chains")
         else:
             for off1, off2 in zip(self.chain_offsets[:-1], self.chain_offsets[1:]):
+                if off1 == off2:
+                    # no samples left, e.g. after filtering
+                    continue
                 chainlist.append(
                     WeightedSamples(
                         samples=self.samples[off1:off2],

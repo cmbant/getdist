@@ -204,6 +204,8 @@ def get_range(param_info):
             dist = args.pop(_p_dist, "uniform")
             pdf_dist = getattr(import_module("scipy.stats", dist), dist)
             lims = pdf_dist.interval(1, **args)
+        else:
+            lims = [None, None]
         return lims[0] if lims[0] != -np.inf else None, lims[1] if lims[1] != np.inf else None, periodic
     elif isinstance(value := param_info.get("value", None), Number):
         return float(value), float(value), False

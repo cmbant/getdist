@@ -23,7 +23,7 @@ from getdist.densities import getContourLevels as getImportContourLevels
 from getdist.paramnames import ParamInfo, ParamNames
 from getdist.parampriors import ParamBounds
 
-pickle_version = 22
+pickle_version = 23
 
 
 class MCSamplesError(WeightedSampleError):
@@ -117,6 +117,7 @@ def loadMCSamples(
                 and limit_settings(new_settings) == limit_settings(old_settings)
             ):
                 # use exactly the settings requested now, not any left over from when the cache was made
+                cache.root = samples.root  # may have been cached using a different relative path
                 cache.updateSettings(ini=samples.ini, doUpdate=new_settings != old_settings)
                 return cache
         except Exception:
@@ -421,6 +422,7 @@ class MCSamples(Chains):
         if self.force_twotail:
             logging.warning("Computing two tail limits")
         ini.setAttr("max_corr_2D", self)
+        ini.setAttr("use_effective_samples_2D", self)
 
         if ini.hasKey("contours"):
             ini.setAttr("contours", self)
@@ -945,6 +947,10 @@ class MCSamples(Chains):
                     corr += chain.getAutocorrelation(j, maxoff, normalized=False) * chain.norm
                 corr /= self.norm * self.vars[j]
                 N = chains._correlation_length(corr)
+                if not N > 0:
+                    # e.g. does not vary within any of the chains
+                    lines += parNames[j] + f"{'---':>15} {'---':>15} {'---':>15}\n"
+                    continue
                 maxN = max(N, maxN)
                 form = "%15.2E"
                 if self.mean_mult > 1:

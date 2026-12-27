@@ -33,6 +33,31 @@ class PlotRegressionTest(unittest.TestCase):
             ]:
                 self.assertEqual([p.name for p in g.get_param_array(roots, params)], expected)
 
+        # parameters only in later roots, and with other names there
+        other = MCSamples(samples=self.s1.samples, names=["a1", "c1", "c2", "alt"], renames={"alt": "b1"})
+        roots = [self.s1, other]
+        for params, expected in [
+            (["a1", "c*"], ["a1", "c1", "c2"]),
+            (["b1", "*"], ["b1", "a1", "a2", "b2", "c1", "c2"]),
+        ]:
+            self.assertEqual([p.name for p in g.get_param_array(roots, params)], expected)
+
+    def test_renamed_params_and_markers(self):
+        other = MCSamples(samples=self.s2.samples[:, :2], names=["x1", "x2"], renames={"x1": "a1", "x2": "a2"})
+        g = plots.get_subplot_plotter()
+        g.triangle_plot([self.s1, other], ["a1", "a2"])
+        self.assertIs(g.get_axes_for_params("a1"), g.subplots[0, 0])
+        self.assertIs(g.get_axes_for_params("a1", "a2"), g.subplots[1, 0])
+
+    def test_legend_offset(self):
+        g = plots.get_single_plotter()
+        g.plot_2d([self.s1, self.s2], "a1", "a2", colors=["red", "blue"])
+        legend = g.add_legend(["B"], line_offset=1)
+        self.assertEqual(matplotlib.colors.to_hex(legend.get_lines()[0].get_color()), "#0000ff")
+        g = plots.get_single_plotter()
+        g.plot_2d_scatter([self.s1, self.s2], "a1", "a2", line_offset=1)
+        self.assertEqual(len(g.add_legend(["B"], line_offset=1).get_texts()), 1)
+
     def test_inputs_and_settings_not_modified(self):
         g = plots.get_single_plotter()
         g.settings.plot_args = {"alpha": 0.5}
@@ -67,6 +92,14 @@ class PlotRegressionTest(unittest.TestCase):
         self.assertAlmostEqual(peak(), 1, 2)
         g.settings.norm_1d_density = True
         self.assertLess(peak(), 0.6)
+
+        # curves with different scales should not be clipped
+        narrow = MCSamples(samples=self.s1.samples * [1, 0.2, 1, 1], names=self.names)
+        g = plots.get_subplot_plotter()
+        g.settings.norm_1d_density = True
+        g.plots_1d(narrow, ["a1", "a2"], share_y=True, normalized=None)
+        for ax in g.fig.axes:
+            self.assertGreater(ax.get_ylim()[1], np.max(ax.lines[0].get_ydata()))
 
     def test_ticks(self):
         g = plots.get_single_plotter()
