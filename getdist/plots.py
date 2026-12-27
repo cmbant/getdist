@@ -258,7 +258,7 @@ class GetDistPlotSettings(_BaseObject):
             else:
                 return max(5, var + self.scaling_factor * (ax_size - self.scaling_reference_size))
         else:
-            return var + 2 * (self.scaling_max_axis_size - self.scaling_reference_size)
+            return var + self.scaling_factor * (self.scaling_max_axis_size - self.scaling_reference_size)
 
     def scaled_linewidth(self, ax_size, linewidth):
         linewidth = linewidth or self.linewidth
@@ -514,10 +514,12 @@ class MCSampleAnalysis(_BaseObject):
             raise GetDistPlotError("MixtureND is a distribution not a set of samples")
         elif not isinstance(root, str):
             raise GetDistPlotError("Root names must be strings (or MCSamples instances)")
-        if root in self.mcsamples and cache:
-            return self.mcsamples[root]
         if os.path.isabs(root):
             file_root = root
+        if root in self.mcsamples and cache:
+            cached = self.mcsamples[root]
+            if not file_root or cached.root and os.path.abspath(cached.root) == os.path.abspath(file_root):
+                return cached
         job_item = None
         if self.chain_settings_have_priority:
             dist_settings = dict(settings) if settings else {}
@@ -551,6 +553,7 @@ class MCSampleAnalysis(_BaseObject):
             dist_settings.update(self.ini.params)
             if settings:
                 dist_settings.update(settings)
+        self.remove_root(root)
         self.mcsamples[root] = loadMCSamples(file_root, self.ini, job_item, settings=dist_settings)
         return self.mcsamples[root]
 
@@ -750,8 +753,8 @@ class GetDistPlotter(_BaseObject):
             plotter.settings.scaling = scaling
         if width_inch:
             plotter.settings.fig_width_inch = width_inch
-            if not kwargs.get("settings") and rc_sizes:
-                plotter.settings.rc_sizes()
+        if not kwargs.get("settings") and rc_sizes:
+            plotter.settings.rc_sizes()
         return plotter
 
     def __del__(self):
@@ -802,12 +805,10 @@ class GetDistPlotter(_BaseObject):
         :return: The updated dict of arguments.
         """
         if isinstance(self.settings.plot_args, Mapping):
-            args = self.settings.plot_args
+            args = dict(self.settings.plot_args)
         elif isinstance(self.settings.plot_args, (list, tuple)):
             if len(self.settings.plot_args) > plotno:
-                args = self.settings.plot_args[plotno]
-                if args is None:
-                    args = {}
+                args = dict(self.settings.plot_args[plotno] or {})
             else:
                 args = {}
         elif not self.settings.plot_args:
@@ -1008,6 +1009,7 @@ class GetDistPlotter(_BaseObject):
 
         title_limit = title_limit if title_limit is not None else self.settings.title_limit
         if normalized:
+            density = copy.copy(density)
             density.normalize()
 
         kwargs = self._get_line_styles(plotno, **kwargs)
@@ -1207,9 +1209,7 @@ class GetDistPlotter(_BaseObject):
                 else:  # matplotlib 3.8+
                     cs.set_dashes([(0, dashes)] * len(cs.levels))
             if proxy_ix >= 0:
-                line = matplotlib.lines.Line2D(
-                    [0, 1], [0, 1], ls=linestyles[0], lw=lws, color=cols[0], alpha=args.get("alpha")
-                )
+                line = matplotlib.lines.Line2D([0, 1], [0, 1], ls=linestyles[0], lw=lws, color=cols[0], alpha=alpha)
                 if dashes:
                     line.set_dashes(dashes)
                 self.contours_added[proxy_ix] = line
@@ -1486,6 +1486,7 @@ class GetDistPlotter(_BaseObject):
             line_args = [{}] * nroots
         elif isinstance(line_args, Mapping):
             line_args = [line_args] * nroots
+        line_args = list(line_args)
         if len(line_args) < nroots:
             line_args += [{}] * (nroots - len(line_args))
         colors = self._get_color_at_index(kwargs.get("colors"))
@@ -1672,7 +1673,7 @@ class GetDistPlotter(_BaseObject):
         no_ylabel=False,
         no_ytick=False,
         no_zero=False,
-        normalized=False,
+        normalized=None,
         param_renames=None,
         ax=None,
         **kwargs,
@@ -1723,6 +1724,8 @@ class GetDistPlotter(_BaseObject):
 
         """
         roots = makeList(roots)
+        if normalized is None:
+            normalized = self.settings.norm_1d_density
         ax = self.get_axes(ax, pars=(param,))
         plotparam = None
         plotroot = None
@@ -1896,7 +1899,7 @@ class GetDistPlotter(_BaseObject):
         :param ny: optional specified number of rows
         :return: n_cols, n_rows
         """
-        plot_col = nx or round(np.sqrt(nplot / 1.4))
+        plot_col = nx or (-(-nplot // ny) if ny else round(np.sqrt(nplot / 1.4)))
         plot_row = ny or (nplot + plot_col - 1) // plot_col
         return plot_col, plot_row
 
@@ -1978,6 +1981,13 @@ class GetDistPlotter(_BaseObject):
         if isinstance(params, str):
             return names.parsWithNames(params, error=True, renames=renames)
         else:
+            params = [
+                p
+                for param in params
+                for p in (
+                    names.getMatches(param) if isinstance(param, str) and ("*" in param or "?" in param) else [param]
+                )
+            ]
             is_param_info = [isinstance(param, ParamInfo) for param in params]
             error = [not a for a in is_param_info]
             # Add renames of given ParamInfo's to the renames dict
@@ -1996,7 +2006,9 @@ class GetDistPlotter(_BaseObject):
                     new or old for new, old in zip(names.parsWithNames(params_names, error=error, renames=renames), old)
                 ]
             # check if requesting parameter that is not in the first root
-            has_names = [i for i, param_name in enumerate(params_names) if names.hasParam(param_name)]
+            has_names = [
+                i for i, param_name in enumerate(params_names) if names.parWithName(param_name, renames=renames)
+            ]
             not_names = [i for i in range(len(params)) if i not in has_names]
             if not not_names:
                 return names.parsWithNames(params_names, renames=renames)
@@ -2109,12 +2121,12 @@ class GetDistPlotter(_BaseObject):
         lines = []
         if len(self.contours_added) == 0:
             for i in range(len(legend_labels)):
-                args = self.lines_added.get(i)
+                args = self.lines_added.get(i + line_offset)
                 if not args:
                     if not figure:
                         ax_lines = self.get_axes(ax).lines
-                        if len(ax_lines) > i:
-                            lines.append(ax_lines[i])
+                        if len(ax_lines) > i + line_offset:
+                            lines.append(ax_lines[i + line_offset])
                             continue
                     args = self._get_line_styles(i + line_offset)
                 args.pop("filled", None)
@@ -2128,6 +2140,7 @@ class GetDistPlotter(_BaseObject):
                     if args:
                         args.pop("filled", None)
                         lines[i] = matplotlib.lines.Line2D([0, 1], [0, 1], **args)
+            lines = lines[line_offset:]
 
         args = kwargs.copy()
         args["ncol"] = legend_ncol
@@ -2374,7 +2387,9 @@ class GetDistPlotter(_BaseObject):
             ax = self._subplot_number(
                 i,
                 pars=(param,),
-                sharey=None if (i == 0 or not share_y or self.settings.norm_1d_density) else self.subplots[0, 0],
+                sharey=None
+                if (i == 0 or not share_y or kwargs.get("normalized", self.settings.norm_1d_density))
+                else self.subplots[0, 0],
             )
             if roots_per_param:
                 plot_roots = roots[i]
@@ -2533,7 +2548,7 @@ class GetDistPlotter(_BaseObject):
                 else:
                     ax = self._subplot_number(0)
         if pars is not None and ax is not None:
-            ax.getdist_pars = pars
+            ax.getdist_params = pars
         return ax
 
     def _subplot(self, x, y, pars=None, **kwargs):
@@ -2602,11 +2617,11 @@ class GetDistPlotter(_BaseObject):
         if isinstance(marker_args, (list, tuple)):
             for marker, marker_arg in zip(makeList(markers), marker_args):
                 if color:
-                    marker_arg["color"] = color
+                    marker_arg = dict(marker_arg, color=color)
                 add_proc(marker, ax=ax, **marker_arg)
         else:
             if color:
-                marker_args["color"] = color
+                marker_args = dict(marker_args, color=color)
             add_proc(markers, ax=ax, **marker_args)
 
     # noinspection PyUnboundLocalVariable
@@ -2927,9 +2942,9 @@ class GetDistPlotter(_BaseObject):
                             contour_args=upper_contour_args,
                         )
                     if marker is not None:
-                        self.add_y_marker(marker, ax=ax, **marker_args)
+                        self._add_marker_list(marker, ax, marker_args, y=True)
                     if marker2 is not None:
-                        self.add_x_marker(marker2, ax=ax, **marker_args)
+                        self._add_marker_list(marker2, ax, marker_args)
                     if upper_label_right and i2 == bottom:
                         ax.yaxis.set_label_position("right")
                         ax.yaxis.set_offset_position("right")
@@ -2958,7 +2973,9 @@ class GetDistPlotter(_BaseObject):
             )
             self.add_colorbar_label(cb, col_param, label_rotation=-self.settings.colorbar_label_rotation)
 
-        labels = self._default_legend_labels(legend_labels, roots1d)
+        labels = self._default_legend_labels(
+            legend_labels, list(roots) + [root for root in upper_roots or [] if root not in roots]
+        )
 
         if (
             not legend_loc
@@ -3154,10 +3171,11 @@ class GetDistPlotter(_BaseObject):
         """
         kwargs = {"orientation": orientation}
         kwargs.update(colorbar_args)
-        cb = self.fig.colorbar(mappable, ax=self.get_axes(ax), **kwargs)
+        orientation = kwargs["orientation"]
+        cb = self.fig.colorbar(self.last_scatter if mappable is None else mappable, ax=self.get_axes(ax), **kwargs)
         cb.set_alpha(1)
         if not ax_args.get("color_label_in_axes"):
-            self.add_colorbar_label(cb, param)
+            self.add_colorbar_label(cb, param, label_rotation=0 if orientation == "horizontal" else None)
         self._set_axis_properties(
             cb.ax.yaxis if orientation == "vertical" else cb.ax.xaxis,
             self.settings.colorbar_tick_rotation or 0,
@@ -3193,7 +3211,7 @@ class GetDistPlotter(_BaseObject):
         :param label_rotation: If set rotates the label (degrees)
         """
 
-        label_rotation = label_rotation or self.settings.colorbar_label_rotation
+        label_rotation = self.settings.colorbar_label_rotation if label_rotation is None else label_rotation
         kwargs = {}
         if label_rotation and (10 < -label_rotation < 170):
             kwargs["va"] = "bottom"
@@ -3267,7 +3285,10 @@ class GetDistPlotter(_BaseObject):
             if hasattr(param, "getDerived"):
                 samples.append(param.getDerived(self._make_param_object(names, pts)))
             else:
-                samples.append(pts[:, names.numberOfName(param.name)])
+                ix = names.numberOfName(param.name)
+                if ix < 0:
+                    raise GetDistPlotError(f"Parameter {param.name} not found in samples for scatter plot")
+                samples.append(pts[:, ix])
         fixed_color = kwargs.get("fixed_color")  # if actually just a plain scatter plot
         if mcsamples:
             # use most samples, but alpha with weight
@@ -3279,7 +3300,7 @@ class GetDistPlotter(_BaseObject):
             filt = weights > max_weight / (100 * dup_fac)
             x = samples[0][filt]
             y = samples[1][filt]
-            z = samples[2][filt]
+            z = samples[2 if len(samples) > 2 else 0][filt]
             # split up high-weighted samples into multiple copies
             weights = weights[filt] / max_weight * dup_fac  # type: ignore
             intweights = np.ceil(weights)
@@ -3434,8 +3455,8 @@ class GetDistPlotter(_BaseObject):
                 **contour_args[i],
             )
             xlims, ylims = self._update_limits(res, xlims, ylims)
+        params = params_for_plots[0]
         if "lims" not in kwargs:
-            params = params_for_plots[0]
             lim1 = self._check_param_ranges(roots[0], params[0].name, xlims[0], xlims[1])
             lim2 = self._check_param_ranges(roots[0], params[1].name, ylims[0], ylims[1])
             kwargs["lims"] = [lim1[0], lim1[1], lim2[0], lim2[1]]
@@ -3659,7 +3680,7 @@ class GetDistPlotter(_BaseObject):
         if not ax:
             if not self.fig:
                 self.make_figure()
-            ax = self._subplot(0, 0, pars=(p.name for p in params[:3]), projection="3d")
+            ax = self._subplot(0, 0, pars=tuple(params[:3]), projection="3d")
             ax.dist = dist
         pts = []
         for i, (root, alph, mark) in enumerate(extend_list_zip(roots, alpha, marker)):
@@ -3724,8 +3745,10 @@ class GetDistPlotter(_BaseObject):
         if animate:
             from matplotlib import animation
 
+            azim0 = ax.azim
+
             def rotate(angle):
-                ax.view_init(azim=azim + angle)
+                ax.view_init(elev=elev, azim=azim0 + angle)
 
             # note this is slow in notebook when using low thin factors
             self.fig.rot_animation = animation.FuncAnimation(
@@ -3786,10 +3809,8 @@ class GetDistPlotter(_BaseObject):
         """
         if fname is None:
             fname = os.path.basename(sys.argv[0]).replace(".py", "")
-        if tag:
-            fname += "_" + tag
-        if "." not in fname:
-            fname += "." + getdist.default_plot_output
+        base, ext = os.path.splitext(fname)
+        fname = base + ("_" + tag if tag else "") + (ext or "." + getdist.default_plot_output)
         if adir is not None and os.sep not in fname and "/" not in fname:
             fname = os.path.join(adir, fname)
         adir = os.path.dirname(fname)
