@@ -4,7 +4,7 @@ import sys
 
 from getdist import covmat
 
-if len(sys.argv) < 4:
+if len(sys.argv) < 5:
     print("covscale rescales parameter(s) in all .covmat files in a directory and outputs to another directory")
     print("Usage: python covscale.py in_dir out_dir param1:param2:.. fac1:fac2:..")
     sys.exit()

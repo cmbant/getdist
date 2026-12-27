@@ -47,6 +47,12 @@ def last_modified(files):
     return max(os.path.getmtime(fname) for fname in files if os.path.exists(fname))
 
 
+def _correlation_length(corr, min_corr=0.05):
+    # sum autocorrelation up to first point below threshold (or all of it if never below)
+    below = np.flatnonzero(~(corr > min_corr * corr[0]))
+    return corr[0] + 2 * np.sum(corr[1 : below[0] if len(below) else None])
+
+
 def slice_or_none(x, start=None, end=None):
     return x[start:end] if hasattr(x, "__getitem__") else None
 
@@ -89,13 +95,15 @@ def chainFiles(root, chain_indices=None, ext=".txt", separator="_", first_chain=
     """
 
     folder = os.path.dirname(root)
+    if not os.path.isdir(folder or "."):
+        return []
     if root.endswith((os.sep, "/")):
         reg_exp = re.compile("(?P<num>[0-9]+)?" + re.escape(ext))
     else:
         basename = os.path.basename(root)
         reg_exp = re.compile(re.escape(basename) + "(" + re.escape(separator) + "(?P<num>[0-9]+))?" + re.escape(ext))
     files = []
-    for f in sorted(os.listdir(folder)):
+    for f in sorted(os.listdir(folder or ".")):
         if match := reg_exp.fullmatch(f):
             index = int(match.group("num") or 0)
             if (
@@ -226,15 +234,27 @@ class WeightedSamples:
 
         self.precision = "%.8e"
         self.min_weight_ratio = min_weight_ratio
+        self.files_are_chains = files_are_chains
         if filename:
-            cols = loadNumpyTxt(filename, skiprows=ignore_rows)
+            cols = loadNumpyTxt(filename, skiprows=int(ignore_rows))
+            if 0 < ignore_rows < 1:
+                cols = cols[round(len(cols) * ignore_rows) :]
             if not len(cols):
                 raise WeightedSampleError(f"Empty chain: {filename}")
             self.setColData(cols, are_chains=files_are_chains)
             self.name_tag = name_tag or os.path.basename(filename)
         else:
+            if 0 < ignore_rows < 1 and samples is not None:
+                # a list or tuple is a list of parameter vectors
+                num = len(samples[0]) if isinstance(samples, (list, tuple)) else len(samples)
+                ignore_rows = round(num * ignore_rows)
+            ignore_rows = int(ignore_rows)
+            if ignore_rows and isinstance(samples, (list, tuple)):
+                samples = [x[ignore_rows:] for x in samples]
+            else:
+                samples = slice_or_none(samples, ignore_rows)
             self.setSamples(
-                slice_or_none(samples, ignore_rows),
+                samples,
                 slice_or_none(weights, ignore_rows),
                 slice_or_none(loglikes, ignore_rows),
             )
@@ -435,7 +455,7 @@ class WeightedSamples:
         :return: zero-based array giving auto-correlations
         """
         if maxOff is None:
-            maxOff = self.n - 1
+            maxOff = self.numrows - 1
         d = self.mean_diff(paramVec) * self.weights
         corr = autoConvolve(d, n=maxOff + 1, normalize=True)
         if normalized:
@@ -460,9 +480,7 @@ class WeightedSamples:
         """
         if corr is None:
             corr = self.getAutocorrelation(j, self.numrows // 10, weight_units=weight_units)
-        ix = np.argmin(corr > min_corr * corr[0])
-        N = corr[0] + 2 * np.sum(corr[1:ix])
-        return N
+        return _correlation_length(corr, min_corr)
 
     def getEffectiveSamples(self, j=0, min_corr=0.05):
         """
@@ -472,6 +490,17 @@ class WeightedSamples:
         :param min_corr: the minimum value of the auto-correlation to use when estimating the correlation length
         """
         return self.get_norm() / self.getCorrelationLength(j, min_corr=min_corr)
+
+    def _getMaxOffsetKDE(self, paramVec, min_corr=0.05):
+        # Maximum offset for estimating KDE effective samples, a bit more than the correlation length.
+        # If correlation does not decay the samples may just be independent but ordered (e.g. sets of samples joined
+        # together), so then only use nearby points rather than risk massively over-smoothing.
+        corr = self.getAutocorrelation(paramVec, self.numrows // 10, weight_units=False)
+        if np.all(corr > min_corr * corr[0]):
+            length = corr[0]
+        else:
+            length = self.getCorrelationLength(paramVec, min_corr=min_corr, corr=corr)
+        return int(length * 1.5) + 4
 
     def getEffectiveSamplesGaussianKDE(self, paramVec, h=0.2, scale=None, maxoff=None, min_corr=0.05):
         """
@@ -504,7 +533,7 @@ class WeightedSamples:
         # Dependence is from very correlated points due to MCMC rejections;
         # Shouldn't need more than about correlation length
         if maxoff is None:
-            maxoff = int(self.getCorrelationLength(d, weight_units=False) * 1.5) + 4
+            maxoff = self._getMaxOffsetKDE(d)
         maxoff = min(maxoff, self.numrows // 10)  # can get problems otherwise if weights are all very large
         uncorr_len = self.numrows // 2
         uncorr_term = 0
@@ -536,9 +565,12 @@ class WeightedSamples:
             )
 
         threshold = min_corr * corr[0]
-        corr[1] = corr_k(1)
-        if corr[1] < threshold:
+        if maxoff > 0:
+            corr[1] = corr_k(1)
+        if maxoff < 1 or corr[1] < threshold:
             N = corr[0]
+        elif maxoff == 1:
+            N = corr[0] + 2 * corr[1]
         else:
             corr[2] = corr_k(2)
             if corr[2] > threshold:
@@ -598,16 +630,7 @@ class WeightedSamples:
         # Dependence is from very correlated points due to MCMC rejections;
         # Shouldn't need more than about correlation length
         if maxoff is None:
-            maxoff = (
-                int(
-                    max(
-                        self.getCorrelationLength(d1, weight_units=False),
-                        self.getCorrelationLength(d2, weight_units=False),
-                    )
-                    * 1.5
-                )
-                + 4
-            )
+            maxoff = max(self._getMaxOffsetKDE(d1), self._getMaxOffsetKDE(d2))
         maxoff = min(maxoff, self.numrows // 10)  # can get problems otherwise if weights are all very large
         uncorr_len = self.numrows // 2
         uncorr_term = 0
@@ -688,7 +711,7 @@ class WeightedSamples:
         :return: parameter variance
         """
         if isinstance(paramVec, (list, tuple)):
-            return np.array([self.var(p) for p in paramVec])
+            return np.array([self.var(p, where) for p in paramVec])
         if where is not None:
             return np.dot(self.mean_diff(paramVec, where) ** 2, self.weights[where]) / self.get_norm(where)
         else:
@@ -875,7 +898,6 @@ class WeightedSamples:
 
     @staticmethod
     def thin_indices_single_samples(factor, weights):
-        numrows = len(weights)
         norm1 = np.sum(weights)
         weights = weights.astype(int)
         norm = np.sum(weights)
@@ -890,27 +912,8 @@ class WeightedSamples:
             # noinspection PyTupleAssignmentBalance
             _, thin_ix = np.unique(cumsum, return_index=True)
         else:
-            tot = 0
-            i = 0
-            thin_ix = np.empty(norm // factor, dtype=int)
-            ix = 0
-            mult = weights[i]
-            while i < numrows:
-                if mult + tot < factor:
-                    tot += mult
-                    i += 1
-                    if i < numrows:
-                        mult = weights[i]
-                else:
-                    thin_ix[ix] = i
-                    ix += 1
-                    if mult == factor - tot:
-                        i += 1
-                        if i < numrows:
-                            mult = weights[i]
-                    else:
-                        mult -= factor - tot
-                    tot = 0
+            # sample where the total weight first reaches each multiple of factor
+            thin_ix = np.searchsorted(np.cumsum(weights), factor * np.arange(1, norm // factor + 1))
 
         return thin_ix
 
@@ -986,9 +989,9 @@ class WeightedSamples:
         """
         scale = np.min(logLikes)
         if self.loglikes is not None:
-            self.loglikes += logLikes
-        self.weights = np.asarray(self.weights, dtype=np.float64)
-        self.weights *= np.exp(-(logLikes - scale))
+            self.loglikes = self.loglikes + logLikes
+        # not in place, as arrays may be shared with the caller
+        self.weights = self.weights * np.exp(-(logLikes - scale))
         self._weightsChanged()
 
     def cool(self, cool: float):
@@ -1001,8 +1004,7 @@ class WeightedSamples:
             raise WeightedSampleError("Samples have no likelihood values, required to cool")
         MaxL = np.min(self.loglikes)
         newL = self.loglikes * cool
-        self.weights = np.asarray(self.weights, dtype=np.float64)
-        self.weights *= np.exp(-(newL - self.loglikes) - (MaxL * (1 - cool)))
+        self.weights = self.weights * np.exp(-(newL - self.loglikes) - (MaxL * (1 - cool)))
         self.loglikes = newL
         self._weightsChanged()
 
@@ -1025,13 +1027,7 @@ class WeightedSamples:
             if min_weight < max_weight * min_weight_ratio:
                 self.filter(self.weights > max_weight * min_weight_ratio)
 
-    def deleteFixedParams(self):
-        """
-        Removes parameters that do not vary (are the same in all samples).
-        This includes parameters that are all NaN.
-
-        :return: tuple (list of fixed parameter indices that were removed, fixed values)
-        """
+    def _getFixedParams(self):
         fixed = []
         values = []
         for i in range(self.samples.shape[1]):
@@ -1040,6 +1036,16 @@ class WeightedSamples:
                 if np.allclose(self.samples[:, i], mean, rtol=1e-12, atol=0, equal_nan=True):
                     fixed.append(i)
                     values.append(mean)
+        return fixed, values
+
+    def deleteFixedParams(self):
+        """
+        Removes parameters that do not vary (are the same in all samples).
+        This includes parameters that are all NaN.
+
+        :return: tuple (list of fixed parameter indices that were removed, fixed values)
+        """
+        fixed, values = self._getFixedParams()
         self.changeSamples(np.delete(self.samples, fixed, 1))
         return fixed, values
 
@@ -1074,8 +1080,7 @@ class WeightedSamples:
             loglikes = np.zeros(self.numrows)
         if make_dirs and not os.path.exists(os.path.dirname(root)):
             os.makedirs(os.path.dirname(root))
-        if root.endswith(".txt"):
-            root = root[:-3]
+        root = root.removesuffix(".txt")
         # noinspection PyTypeChecker
         np.savetxt(
             root + ("" if chain_index is None else "_" + str(chain_index + 1)) + ".txt",
@@ -1178,15 +1183,34 @@ class Chains(WeightedSamples):
         """
 
         if self.chains is None:
-            if self.chain_offsets is not None:
-                # must update chain_offsets to be able to correctly split back into separate filtered chains if needed
-                lens = [0]
-                for off1, off2 in zip(self.chain_offsets[:-1], self.chain_offsets[1:]):
-                    lens.append(np.count_nonzero(where[off1:off2]))
-                self.chain_offsets = np.cumsum(np.array(lens))
+            self._updateChainOffsets(where)
             super().filter(where)
         else:
             raise ValueError("chains are separated, makeSingle first or call filter on individual chains")
+
+    def _updateChainOffsets(self, where):
+        # update chain_offsets to be able to correctly split back into separate chains if needed after
+        # keeping samples selected by where (boolean array or indices)
+        if self.chain_offsets is None:
+            return
+        rows = np.arange(self.chain_offsets[-1])[where]
+        if np.all(rows[1:] >= rows[:-1]):
+            self.chain_offsets = np.searchsorted(rows, self.chain_offsets)
+        else:
+            # samples no longer ordered by chain
+            self.chain_offsets = None
+
+    def thin(self, factor: int):
+        """
+        Thin the samples by the given factor, giving set of samples with unit weight
+
+        :param factor: The factor to thin by
+        """
+        if self.samples is None:
+            raise ValueError("chains are separated, makeSingle first or call thin on individual chains")
+        thin_ix = self.thin_indices(factor)
+        self._updateChainOffsets(thin_ix)
+        super().thin(factor)
 
     def weighted_thin(self, factor: int):
         """
@@ -1309,7 +1333,8 @@ class Chains(WeightedSamples):
         """
         res = {}
         res["weight"] = self.weights[ix]
-        res["loglike"] = self.loglikes[ix]
+        if self.loglikes is not None:
+            res["loglike"] = self.loglikes[ix]
         for i, name in enumerate(self.paramNames.names):
             if want_derived or not name.isDerived:
                 res[name.name] = self.samples[ix, i]
@@ -1394,7 +1419,9 @@ class Chains(WeightedSamples):
             for fname in files_or_samples:
                 print_load_line(fname)
                 try:
-                    self.chains.append(WeightedSamples(fname, **WSkwargs))
+                    self.chains.append(
+                        WeightedSamples(fname, files_are_chains=getattr(self, "files_are_chains", True), **WSkwargs)
+                    )
                 except WeightedSampleError:
                     print_load_line(f"Ignored file {fname} (likely empty)")
             nchains = len(self.chains)
@@ -1520,7 +1547,7 @@ class Chains(WeightedSamples):
                     WeightedSamples(
                         samples=self.samples[off1:off2],
                         weights=self.weights[off1:off2],
-                        loglikes=self.loglikes[off1:off2],
+                        loglikes=slice_or_none(self.loglikes, off1, off2),
                     )
                 )
         return chainlist
@@ -1533,7 +1560,15 @@ class Chains(WeightedSamples):
                             if not combined
         """
         if self.samples is not None:
-            self.removeBurn(ignore_frac)
+            if self.chain_offsets is not None:
+                # remove from the start of each of the combined chains
+                keep = np.zeros(self.numrows, dtype=bool)
+                for off1, off2 in zip(self.chain_offsets[:-1], self.chain_offsets[1:]):
+                    num = int(ignore_frac) if ignore_frac >= 1 else round((off2 - off1) * ignore_frac)
+                    keep[off1 + num : off2] = True
+                self.filter(keep)
+            else:
+                self.removeBurn(ignore_frac)
             self.chains = None
             self.needs_update = True
         else:
@@ -1549,8 +1584,18 @@ class Chains(WeightedSamples):
             fixed, values = super().deleteFixedParams()
             self.chains = None
         else:
-            fixed, values = self.chains[0].deleteFixedParams()
-            for chain in self.chains[1:]:
+            # only delete parameters fixed to the same value in all chains
+            fixed_values = [dict(zip(*chain._getFixedParams())) for chain in self.chains]
+            fixed = [
+                i
+                for i, value in fixed_values[0].items()
+                if all(
+                    i in chain_fixed and np.isclose(chain_fixed[i], value, rtol=1e-12, atol=0, equal_nan=True)
+                    for chain_fixed in fixed_values[1:]
+                )
+            ]
+            values = [fixed_values[0][i] for i in fixed]
+            for chain in self.chains:
                 chain.changeSamples(np.delete(chain.samples, fixed, 1))
         if hasattr(self, "ranges"):
             for ix, value in zip(fixed, values):

@@ -147,6 +147,8 @@ class IniFile:
                 return value
             if isinstance(value, bool):
                 return str(value)[0]
+            if isinstance(value, (list, tuple, np.ndarray)):
+                return " ".join(asIniText(x) for x in value)
             return str(value)
 
         parameterLines = []

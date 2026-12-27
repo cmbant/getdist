@@ -103,15 +103,21 @@ def loadMCSamples(
         try:
             with open(cachefile, "rb") as inp:
                 cache = pickle.load(inp)
+            new_settings = {key: str(value) for key, value in samples.ini.params.items()}
+            old_settings = {key: str(value) for key, value in cache.ini.params.items()}
+
+            def limit_settings(params):
+                return {key: value for key, value in params.items() if key == "all_limits" or key.startswith("limits[")}
+
             if (
                 cache.version == pickle_version
                 and samples.ignore_rows == cache.ignore_rows
                 and samples.min_weight_ratio == cache.min_weight_ratio
+                # limits are stored in the ranges, so cannot be undone just by changing settings
+                and limit_settings(new_settings) == limit_settings(old_settings)
             ):
-                changed = len(samples.contours) != len(cache.contours) or np.any(
-                    np.array(samples.contours) != np.array(cache.contours)
-                )
-                cache.updateSettings(ini=ini, settings=settings, doUpdate=changed)
+                # use exactly the settings requested now, not any left over from when the cache was made
+                cache.updateSettings(ini=samples.ini, doUpdate=new_settings != old_settings)
                 return cache
         except Exception:
             pass
@@ -244,9 +250,7 @@ class MCSamples(Chains):
         self.rootdirname = ""
         self.indep_thin = 0
         if "ignore_rows" in kwargs:
-            if settings is None:
-                settings = {}
-            settings["ignore_rows"] = kwargs["ignore_rows"]  # type: ignore
+            settings = {**(settings or {}), "ignore_rows": kwargs["ignore_rows"]}
         self.ignore_rows = float(kwargs.get("ignore_rows", 0))
         # Do not remove burn-in for nested sampler samples
         if self.sampler == "nested" and not np.isclose(self.ignore_rows, 0):
@@ -617,18 +621,14 @@ class MCSamples(Chains):
             logging.info("Cooled thinned output with temp: %s", cool)
         if self.loglikes is None:
             raise ValueError("writeThinData assumes you have likelihoods and weights")
-        MaxL = np.max(self.loglikes)
+        MaxL = np.min(self.loglikes)
         with open(fname, "w", encoding="utf-8") as f:
-            for i, thin in enumerate(thin_ix):
-                if cool != 1:
-                    newL = self.loglikes[thin] * cool
-                    f.write(f"{np.exp(-(newL - self.loglikes[thin]) - MaxL * (1 - cool)):16.7E}")
-                    f.write(f"{newL:16.7E}")
-                    f.writelines(f"{self.samples[i][j]:16.7E}" for j in range(nparams))
-                else:
-                    f.write(f"{1.0:f}")
-                    f.write(f"{self.loglikes[thin]:f}")
-                    f.writelines(f"{self.samples[i][j]:16.7E}" for j in range(nparams))
+            for thin in thin_ix:
+                newL = self.loglikes[thin] * cool
+                f.write(f"{np.exp(-(newL - self.loglikes[thin]) - MaxL * (1 - cool)):16.7E}")
+                f.write(f"{newL:16.7E}")
+                f.writelines(f"{self.samples[thin, j]:16.7E}" for j in range(nparams))
+                f.write("\n")
         print("Wrote ", len(thin_ix), " thinned samples")
 
     def getCovMat(self):
@@ -784,7 +784,7 @@ class MCSamples(Chains):
             PCdata = PCdata[:, :nparams]
         else:
             u = correlationMatrix
-        evals, evects = np.linalg.eig(u)
+        evals, evects = np.linalg.eigh(u)
         isorted = evals.argsort()
         u = np.transpose(evects[:, isorted])  # redefining u
 
@@ -813,11 +813,9 @@ class MCSamples(Chains):
                 maxi = np.abs(u[i, :]).argmax()
                 u[i, :] = u[i, :] / u[i, maxi] * sd[maxi]
 
-        nrows = PCdata.shape[0]
-        for i in range(nrows):
-            PCdata[i, :] = np.dot(u, PCdata[i, :])
-            if doexp:
-                PCdata[i, :] = np.exp(PCdata[i, :])
+        PCdata = np.dot(PCdata, u.T)
+        if doexp:
+            PCdata = np.exp(PCdata)
 
         PCAtext += "\n"
         PCAtext += "Principal components\n"
@@ -946,8 +944,7 @@ class MCSamples(Chains):
                 for chain in chainlist:
                     corr += chain.getAutocorrelation(j, maxoff, normalized=False) * chain.norm
                 corr /= self.norm * self.vars[j]
-                ix = np.argmin(corr > 0.05 * corr[0])
-                N = corr[0] + 2 * np.sum(corr[1:ix])
+                N = chains._correlation_length(corr)
                 maxN = max(N, maxN)
                 form = "%15.2E"
                 if self.mean_mult > 1:
@@ -1291,7 +1288,7 @@ class MCSamples(Chains):
         mult_bias_correction_order=None,
         min_corr=0.2,
         N_eff=None,
-        use_2D_Neff=False,
+        use_2D_Neff=None,
     ):
         """
         Get optimized kernel density bandwidth matrix in parameter units, using Improved Sheather Jones method in
@@ -1384,7 +1381,7 @@ class MCSamples(Chains):
                     # print 'derotated pars', hx, hy, c
             except ValueError as e:
                 hx, hy, c = fallback_widths(e)
-        elif abs(corr) > self.max_corr_2D or not do_correlated and corr > 0.8:
+        elif abs(corr) > self.max_corr_2D or not do_correlated and abs(corr) > 0.8:
             c = max(min(corr, self.max_corr_2D), -self.max_corr_2D)
             hx = parx.sigma_range / N_eff ** (1.0 / 6)
             hy = pary.sigma_range / N_eff ** (1.0 / 6)
@@ -2261,7 +2258,8 @@ class MCSamples(Chains):
             par.ND_limit_bot = np.empty(ncontours)
             par.ND_limit_top = np.empty(ncontours)
             for i, cont in enumerate(n_d_contours):
-                region = self.samples[indexes[:cont], j]
+                # always include the best sample, even if it has most of the weight
+                region = self.samples[indexes[: max(cont, 1)], j]
                 par.ND_limit_bot[i] = np.min(region)
                 par.ND_limit_top[i] = np.max(region)
             par.bestfit_sample = self.samples[bestfit_ix][j]
@@ -2349,6 +2347,8 @@ class MCSamples(Chains):
         :param include_bestfit: if True, set best fit values by loading from root_name.minimum file (assuming it exists)
         :return: A :class:`~.types.MargeStats` instance
         """
+        if self.needs_update:
+            self.updateBaseStatistics()
         self._setDensitiesandMarge1D()
         m = types.MargeStats()
         m.hasBestFit = False
@@ -2366,6 +2366,8 @@ class MCSamples(Chains):
                  result.names[i].ND_limit_top, result.names[i].ND_limit_bot, and best-fit sample value
                  in result.names[i].bestfit_sample
         """
+        if self.needs_update:
+            self.updateBaseStatistics()
         return self.likeStats or self._setLikeStats()
 
     def getTable(self, columns=1, include_bestfit=False, **kwargs):
@@ -2535,7 +2537,7 @@ class MCSamples(Chains):
         try_t = 1e5
         x, y = 0, 0
         cust2DPlots = []
-        correlationMatrix = self.correlationMatrix
+        correlationMatrix = self.getCorrelationMatrix()
         for _ in range(num_plots):
             try_b = -1e5
             for ix1 in range(nparam):
@@ -2589,7 +2591,7 @@ class MCSamples(Chains):
                 raise ValueError("best_fit_sample is only maximum posterior")
             if self.loglikes is None:
                 raise ValueError("No likelihoods in samples")
-            return self.getParamSampleDict(np.argmin(self.loglikes))
+            return self.getParamSampleDict(np.argmin(self.loglikes), want_derived=want_derived, want_fixed=want_fixed)
         else:
             res = self.getBestFit(max_posterior=max_posterior).getParamDict(include_derived=want_derived)
         if want_fixed:
@@ -2638,9 +2640,8 @@ class MCSamples(Chains):
         else:
             fac = np.sum(self.weights) / np.sum(samps2.weights)
         weights = np.concatenate([self.weights * sample_weights[0], samps2.weights * sample_weights[1] * fac])
-        p1 = self.getParams()
-        p2 = samps2.getParams()
-        samples = np.array([np.concatenate([getattr(p1, name), getattr(p2, name)]) for name in params.list()]).T
+        names = params.list()
+        samples = np.concatenate([s.samples[:, [s.index[name] for name in names]] for s in (self, samps2)])
         samps = MCSamples(
             samples=samples,
             weights=weights,

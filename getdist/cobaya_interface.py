@@ -100,7 +100,7 @@ def MCSamplesFromCobaya(info, collections, name_tag=None, ignore_rows=0, ini=Non
     names = [p + ("*" if is_derived_param(info_params[p]) else "") for p in columns[2:]]
     labels = [(info_params[p] or {}).get(_p_label, p) for p in columns[2:]]
     ranges = {p: get_range(info_params[p]) for p in info_params}  # include fixed parameters not in columns
-    renames = {p: info_params.get(p, {}).get(_p_renames, []) for p in columns[2:]}
+    renames = {p: (info_params.get(p) or {}).get(_p_renames, []) for p in columns[2:]}
     samples = [c[c.data.columns[2:]].values.astype(np.float64) for c in collections]
     weights = [c[_weight].values.astype(np.float64) for c in collections]
     loglikes = [c[_minuslogpost].values.astype(np.float64) for c in collections]
@@ -163,9 +163,11 @@ def get_info_params(info):
     add = info.get(_post, {}).get("add", {})
     # Adding derived params and updating 1d priors
     for param, pinfo in add.get(_params, {}).items():
-        pinfo_old = info_params_full.get(param, {})
-        pinfo_old.update(pinfo)
-        info_params_full[param] = pinfo_old
+        pinfo_old = info_params_full.get(param)
+        if isinstance(pinfo_old, Mapping) and (pinfo is None or isinstance(pinfo, Mapping)):
+            # new dictionary, so as not to change the input info
+            pinfo = {**pinfo_old, **(pinfo or {})}
+        info_params_full[param] = pinfo
     likes += list(add.get(_likelihood, []))
     priors += list(add.get(_prior, []))
     # Add the prior and the likelihood as derived parameters
@@ -250,7 +252,8 @@ def get_sampler_key(filename_or_info, default_sampler_for_chain_type="mcmc"):
 
 def get_sampler_type(filename_or_info, default_sampler_for_chain_type="mcmc"):
     sampler = get_sampler_key(filename_or_info, default_sampler_for_chain_type)
-    sampler_type = yaml_file_or_dict(filename_or_info).get(_sampler, {}).get(sampler, {}).get("sampler_type", None)
+    samplers = yaml_file_or_dict(filename_or_info).get(_sampler, {})
+    sampler_type = (samplers.get(sampler) or {}).get("sampler_type", None)
     if sampler_type is None:
         return "nested" if sampler == "polychord" else sampler
     return sampler_type
@@ -271,6 +274,6 @@ def get_sample_label(filename_or_info):
 
 
 def get_burn_removed(filename_or_info):
-    info = get_info_params(filename_or_info)
+    info = yaml_file_or_dict(filename_or_info)
     # if skip burn in *has already been done*
-    return info.get(_post, {}).get("skip", 0)
+    return (info.get(_post) or {}).get("skip", 0)

@@ -1,3 +1,4 @@
+import ast
 import copy
 import json
 import logging
@@ -590,7 +591,7 @@ def show_converge_stats(rootname=None):
             return
 
         # Get the converge_test_limit from settings
-        converge_test_limit = float(st.session_state.analysis_settings.get("converge_test_limit", "0.2"))
+        converge_test_limit = samples.converge_test_limit
 
         stats = samples.getConvergeTests(converge_test_limit)
         if stats is None:
@@ -1598,8 +1599,7 @@ def main():
                 data = []
                 headers = (
                     ["Parameter", "Mean", "Std Dev"]
-                    + [f"{lim}% Lower" for lim in [68, 95, 99]]
-                    + [f"{lim}% Upper" for lim in [68, 95, 99]]
+                    + [f"{lim * 100:.4g}% {end}" for lim in stats.limits for end in ("Lower", "Upper")]
                     + ["Label"]
                 )
 
@@ -1743,20 +1743,8 @@ def main():
                 # Display the summary
                 st.text(summary)
 
-                # Create a table for the detailed stats
-                data = []
-                for param, stat in stats.items():
-                    row = [param]
-                    row.extend([f"{val:.6g}" for val in stat])
-                    data.append(row)
-
-                # Display as a dataframe
-                import pandas as pd
-
-                df = pd.DataFrame(
-                    data, columns=["Parameter", "R-1", "Var(mean)/mean(var)", "Remaining Chains", "Worst e-value"]
-                )
-                st.dataframe(df, use_container_width=True)
+                # Detailed stats are preformatted text
+                st.text(stats)
 
             if st.button("Close", key="close_converge_stats"):
                 toggle_dialog(None)  # Close all dialogs
@@ -1817,14 +1805,15 @@ def main():
                 # Display eigenvectors
                 st.write("**Eigenvectors:**")
                 data = []
-                for i, vec in enumerate(eigenvectors):
-                    row = [f"PC{i + 1}"] + [f"{v:.6g}" for v in vec]
+                for name, vec in zip(param_names, eigenvectors):
+                    # rows are parameters, columns the principal components
+                    row = [name] + [f"{v:.6g}" for v in vec]
                     data.append(row)
 
                 # Display as a dataframe
                 import pandas as pd
 
-                df = pd.DataFrame(data, columns=["Component"] + param_names)
+                df = pd.DataFrame(data, columns=["Parameter"] + [f"PC{i + 1}" for i in range(len(param_names))])
                 st.dataframe(df, use_container_width=True)
 
             if st.button("Close", key="close_pca"):
@@ -2309,7 +2298,7 @@ def main():
                                             st.session_state.custom_plot_settings[key] = value
                                         else:
                                             try:
-                                                st.session_state.custom_plot_settings[key] = eval(value)
+                                                st.session_state.custom_plot_settings[key] = ast.literal_eval(value)
                                             except Exception:
                                                 if current is None or re.match(r"^[\w]+$", value):
                                                     st.session_state.custom_plot_settings[key] = value

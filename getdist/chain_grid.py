@@ -143,6 +143,6 @@ class ChainDirGrid:
                     return items[0]
                 raise ValueError(
                     f"No exact march for {root} and normalized name {normed_name} "
-                    "is ambiguous: {[i.chainRoot for i in items]!r}"
+                    f"is ambiguous: {[i.chainRoot for i in items]!r}"
                 )
         return item

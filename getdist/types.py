@@ -339,7 +339,7 @@ class ResultTable:
         if paramList is not None:
             self.tableParamNames = self.tableParamNames.filteredCopy(paramList)
         if numFormatter is not None:
-            self.format.numFormatter = numFormatter
+            self.format.numberFormatter = numFormatter
 
         self.results = results
         self.boldBaseParameters = True
@@ -481,7 +481,7 @@ class ResultTable:
         texfile = tempfile.mktemp(suffix=".tex")
         self.write(texfile, document=True, latex_preamble=latex_preamble)
         basefile = os.path.splitext(texfile)[0]
-        outfile = filename or basefile + ".png"
+        outfile = os.path.abspath(filename) if filename else basefile + ".png"
         old_pwd = os.getcwd()
 
         def runCommand(command):
@@ -570,7 +570,7 @@ class BestFit(ParamResults):
         if setParamNameFile is not None:
             self.setLabelsFromParamNames(setParamNameFile)
 
-    def getColumnLabels(self, **_kwargs):
+    def getColumnLabels(self, *_args, **_kwargs):
         return ["Best fit"]
 
     def loadFromFile(self, filename, want_fixed=False):
@@ -638,7 +638,7 @@ class BestFit(ParamResults):
                 return val.chisq
         return None
 
-    def texValues(self, formatter, p, **_kwargs):
+    def texValues(self, formatter, p, *_args, **_kwargs):
         param = self.parWithName(p.name)
         if param is not None:
             return [formatter.numberFormatter.formatNumber(param.best_fit)]

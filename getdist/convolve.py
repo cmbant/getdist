@@ -240,30 +240,27 @@ def convolve2D_periodic(x, y, cache=None, cache_args=(1, 2), periodic_x=True, pe
         x_circ[0, :] += x[-1, :-1]  # Add last row to first row
         x_circ[:, 0] += x[:-1, -1]  # Add last column to first column
         x_circ[0, 0] += x[-1, -1]  # Add corner element
-        N_y, N_x = x_circ.shape
 
     elif periodic_x and not periodic_y:
         # Only x dimension periodic
         x_circ = x[:, :-1].copy()  # Remove last column
         x_circ[:, 0] += x[:, -1]  # Add last column to first column
-        N_y, N_x = x_circ.shape
 
     elif periodic_y and not periodic_x:
         # Only y dimension periodic
         x_circ = x[:-1, :].copy()  # Remove last row
         x_circ[0, :] += x[-1, :]  # Add last row to first row
-        N_y, N_x = x_circ.shape
 
     else:
         # Neither periodic (shouldn't happen, but handle gracefully)
         return convolveFFTn(x, y, "same")
 
-    # Prepare kernel for circular convolution
-    hpad = np.zeros((N_y, N_x), dtype=float)
-    hpad[:ky, :kx] = y
-    # Roll kernel to center it properly for convolution
-    hpad = np.roll(hpad, -(ky // 2), axis=0)
-    hpad = np.roll(hpad, -(kx // 2), axis=1)
+    N_y, N_x = x_circ.shape
+    # Zero pad any non-periodic axis, so that density at one edge does not wrap around to the other
+    if not periodic_y:
+        N_y = int(nearestFFTnumber(ny + ky // 2))
+    if not periodic_x:
+        N_x = int(nearestFFTnumber(nx + kx // 2))
 
     # Cache keys
     if cache is not None:
@@ -277,6 +274,9 @@ def convolve2D_periodic(x, y, cache=None, cache_args=(1, 2), periodic_x=True, pe
     if cache is not None and 2 in cache_args:
         yfft = cache.get(key_y)
     if yfft is None:
+        # Kernel for circular convolution, with center at zero index and wrapped if wider than the period
+        hpad = np.zeros((N_y, N_x), dtype=float)
+        np.add.at(hpad, np.ix_((np.arange(ky) - ky // 2) % N_y, (np.arange(kx) - kx // 2) % N_x), y)
         yfft = np.fft.rfftn(hpad)
         if cache is not None and 2 in cache_args:
             cache[key_y] = yfft
@@ -286,13 +286,13 @@ def convolve2D_periodic(x, y, cache=None, cache_args=(1, 2), periodic_x=True, pe
     if cache is not None and 1 in cache_args:
         xfft = cache.get(key_x)
     if xfft is None:
-        xfft = np.fft.rfftn(x_circ)
+        xfft = np.fft.rfftn(x_circ, (N_y, N_x), axes=(0, 1))
         if cache is not None and 1 in cache_args:
             cache[key_x] = xfft
 
     # Perform convolution in frequency domain
     result_fft = xfft * yfft
-    result = np.fft.irfftn(result_fft, (N_y, N_x), axes=(0, 1))
+    result = np.fft.irfftn(result_fft, (N_y, N_x), axes=(0, 1))[: x_circ.shape[0], : x_circ.shape[1]]
 
     # Extend result back to original size for periodic dimensions
     if periodic_x and periodic_y:
@@ -500,7 +500,8 @@ def convolveGaussianDCT(x, sigma, pad_sigma=4, mode="same", cache=None):
     gauss = cache.get((s, hnorm)) if cache is not None else None
     if gauss is None:
         gauss = np.exp(-((np.arange(0, s) * (np.pi * hnorm)) ** 2) / 2.0)
-        cache[(s, hnorm)] = gauss
+        if cache is not None:
+            cache[(s, hnorm)] = gauss
     res = fftpack.idct(fftpack.dct(padded_x, overwrite_x=fill > 0) * gauss, overwrite_x=fill > 0) / (2 * s)
     if fill == 0:
         return res
@@ -555,11 +556,11 @@ def convolveGaussianTrunc(x, sigma, sigma_range=4, mode="same", cache=None):
             cache[(fill, actual_size, sigma)] = gauss
     res = np.fft.irfft(np.fft.rfft(x, s) * gauss, s)[:actual_size]
     if mode == "same":
-        return res[fill:-fill]
+        return res[fill : fill + x.size]
     elif mode == "full":
         return res
     elif mode == "valid":
-        return res[2 * fill : -2 * fill]
+        return res[2 * fill : x.size]
 
 
 def dct2d(a):

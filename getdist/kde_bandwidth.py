@@ -161,7 +161,7 @@ class KernelOptimizer2D:
         self.do_correlation = do_correlation
         if do_correlation:
             self.aFFT = np.fft.fft2(data[:, :] / np.sum(data))
-            self.aFFT *= np.conj(self.aFFT)
+            self.aFFT = self.aFFT.real**2 + self.aFFT.imag**2
         self.N = Neff
         self.corr = correlation
         try:
@@ -218,7 +218,7 @@ class KernelOptimizer2D:
         w = np.exp(-(f**2) * (4 * pisquared * time))
         wx = w * f ** s[0]
         wy = w * f ** s[1]
-        return wy.dot(self.aFFT).real.dot(wx.T) * (2 * np.pi) ** (np.sum(s))
+        return wy.dot(self.aFFT).dot(wx.T) * (2 * np.pi) ** (np.sum(s))
 
     def AMISE(self, cov, corr=None):
         hx = cov[0]
