@@ -1,6 +1,8 @@
 name: tests
 
+# Runs on Ubuntu by default. Other platforms are only tested before a PyPI release (tags), or when started manually.
 on:
+  workflow_dispatch:
   push:
     paths-ignore:
       - "docs/**"
@@ -14,36 +16,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: "Latest Python 3.14"
-            os: ubuntu-latest
-            python-version: "3.14"
-          - name: "OS X Python 3.10"
-            os: macos-latest
-            python-version: "3.10"
-          - name: "Windows Python 3.x"
-            os: windows-latest
-            python-version: 3.x
+        python-version: ["3.10", "3.14", "3.15"]
 
     steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-          allow-prereleases: true
 
       - name: Ruff Lint
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.python-version == '3.14'
         uses: astral-sh/ruff-action@v4.1.0
         with:
           src: "./getdist"
 
       - name: Ruff Format Check
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.python-version == '3.14'
         uses: astral-sh/ruff-action@v4.1.0
         with:
           src: "./getdist"
@@ -55,33 +45,60 @@ jobs:
           pip install .
           git clone --depth=1 https://github.com/cmbant/getdist_testchains
 
-      - name: Install PyMC and ArviZ (Unix only)
-        if: matrix.os == 'ubuntu-latest'
+      - name: Install PyMC and ArviZ
+        if: matrix.python-version == '3.14'
         run: |
           pip install pymc arviz
 
       - name: Run tests
         run: |
           getdist --help
-          python -m unittest getdist.tests.getdist_test
+          python -m unittest getdist.tests.getdist_test getdist.tests.test_regressions getdist.tests.test_plot_regressions
 
-      - name: Run ArviZ wrapper tests (Unix only)
-        if: matrix.os == 'ubuntu-latest'
+      - name: Run ArviZ wrapper tests
+        if: matrix.python-version == '3.14'
         run: |
           python -m unittest getdist.tests.test_arviz_wrapper
 
+  other-platforms:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install dependencies
+        run: |
+          python --version
+          pip install .
+          git clone --depth=1 https://github.com/cmbant/getdist_testchains
+
+      - name: Run tests
+        run: |
+          getdist --help
+          python -m unittest getdist.tests.getdist_test getdist.tests.test_regressions getdist.tests.test_plot_regressions
+
   deploy:
-    needs: build
+    needs: [build, other-platforms]
     runs-on: ubuntu-latest
     if: github.repository_owner == 'cmbant' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     permissions:
       id-token: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
 
       - name: Install dependencies
         run: |
