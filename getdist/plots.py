@@ -554,7 +554,9 @@ class MCSampleAnalysis(_BaseObject):
             if settings:
                 dist_settings.update(settings)
         samples = loadMCSamples(file_root, self.ini, job_item, settings=dist_settings)
-        self.remove_root(root)
+        if root in self.mcsamples:
+            # clear densities cached for previously loaded samples
+            self.remove_root(root)
         self.mcsamples[root] = samples
         return samples
 

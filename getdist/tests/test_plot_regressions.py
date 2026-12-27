@@ -42,6 +42,12 @@ class PlotRegressionTest(unittest.TestCase):
         ]:
             self.assertEqual([p.name for p in g.get_param_array(roots, params)], expected)
 
+    def test_densities_cached_on_first_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.s1.saveAsText(os.path.join(tmp, "chain"))
+            analyser = plots.get_single_plotter(chain_dir=tmp).sample_analyser
+            self.assertIs(analyser.get_density("chain", "a1"), analyser.get_density("chain", "a1"))
+
     def test_renamed_params_and_markers(self):
         other = MCSamples(samples=self.s2.samples[:, :2], names=["x1", "x2"], renames={"x1": "a1", "x2": "a2"})
         g = plots.get_subplot_plotter()
