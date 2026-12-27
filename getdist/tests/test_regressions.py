@@ -472,3 +472,56 @@ class OptimizeBandwidthTest(unittest.TestCase):
         density = samples.get2DDensity("x", "y")
         density.normalize()
         self.assertAlmostEqual(density.Prob(0.3, 0.3), 2 / np.pi * np.exp(-0.09), delta=0.08)
+
+    def test_flat(self):
+        # wide optimal smoothing for uniform distributions should not be restricted to less than the rule of thumb
+        x = np.random.default_rng(7).uniform(size=(2000, 2))
+        samples = MCSamples(samples=x, names=["x", "y"], ranges={"x": [0, 1], "y": [0, 1]}, ignore_rows=0)
+        density = samples.get1DDensity("x")
+        self.assertGreater(np.min(density.P), 0.85)
+        density = samples.get2DDensity("x", "y")
+        self.assertGreater(np.min(density.P), 0.65)
+
+    def test_matrix(self):
+        # modes with different correlations, so correlation of all the samples is a poor choice for the kernel shape
+        rng = np.random.default_rng(8)
+        x = rng.standard_normal((6000, 2)) * 0.6
+        x[:3000] += [1, -1]
+        x[3000:] += [-1, 1]
+        grid = np.linspace(-3.5, 3.5, 80)
+        xgrid, ygrid = np.meshgrid(grid, grid)
+        true = sum(np.exp(-((xgrid - m) ** 2 + (ygrid + m) ** 2) / 0.72) for m in (-1, 1)) / 2 / (2 * np.pi * 0.36)
+
+        def bandwidth_and_density(params):
+            samples = MCSamples(samples=x, names=["x", "y"], ignore_rows=0)
+            matrices = []
+            optimize = samples._optimizeBandwidth2D
+            samples._optimizeBandwidth2D = lambda *args: matrices.append(optimize(*args)) or matrices[-1]
+            density = samples.get2DDensity(*params)
+            density.normalize()
+            return matrices[0], density
+
+        (hx, hy, corr), density = bandwidth_and_density(("x", "y"))
+        self.assertLess(abs(corr), 0.4)
+        P = np.array([density.Prob(grid, np.full_like(grid, y)) for y in grid])
+        self.assertLess(np.sum((P - true) ** 2) / np.sum(true**2), 0.004)
+        # should not depend on the order of the parameters
+        np.testing.assert_allclose(bandwidth_and_density(("y", "x"))[0], (hy, hx, corr), atol=0.03)
+
+    def test_mask_function(self):
+        x = np.random.default_rng(9).standard_normal((4000, 2))
+        x = x[x[:, 0] > x[:, 1]]
+        calls = []
+
+        def mask_function(minx, miny, stepx, stepy, mask):
+            calls.append(1)
+            xs = minx + np.arange(mask.shape[1]) * stepx
+            ys = miny + np.arange(mask.shape[0]) * stepy
+            mask[xs[np.newaxis, :] < ys[:, np.newaxis]] = 0
+
+        samples = MCSamples(samples=x, names=["x", "y"], ignore_rows=0)
+        density = samples.get2DDensityGridData("x", "y", mask_function=mask_function)
+        self.assertLessEqual(len(calls), 2)
+        density.normalize()
+        self.assertAlmostEqual(density.Prob(0.3, 0.0), np.exp(-0.045) / np.pi, delta=0.05)
+        self.assertAlmostEqual(density.Prob(-1.0, 1.0), 0)

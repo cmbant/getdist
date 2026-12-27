@@ -1323,6 +1323,8 @@ class MCSamples(Chains):
         return widths
 
     def _optimizeBandwidthScale1D(self, bins, par, h, N_eff, boundary_correction_order, mult_bias_correction_order):
+        if not h > 0:
+            return 1.0
         smooth_1D = h * (bins.size - 1)
         widths = self._getEdgeWeights(par, bins.size)
 
@@ -1338,7 +1340,7 @@ class MCSamples(Chains):
 
         variance = kde.multiplicative_bias_variance_factor(mult_bias_correction_order) / (N_eff * smooth_1D)
         try:
-            return kde.optimize_bandwidth_scale(bins, smooth, variance, max_scale=0.2 / h)
+            return kde.optimize_bandwidth_scale(bins, smooth, variance, max_scale=max(1.0, 0.25 / h))
         except kde.KDEError as e:
             logging.warning("Using rule of thumb bandwidth for %s: %s", par.name, e)
             return 1.0
@@ -1365,7 +1367,7 @@ class MCSamples(Chains):
         Get optimized kernel density bandwidth matrix in parameter units, using Improved Sheather Jones method in
         sheared parameters. The shearing is determined using the covariance, so you know the distribution is
         multi-modal, potentially giving 'fake' correlation, turn off shearing by setting min_corr=1.
-        If using multiplicative bias correction, the overall scale of the matrix is then optimized to minimize the
+        If using multiplicative bias correction, the scale and shape of the matrix are then optimized to minimize the
         estimated error of the bias-corrected density.
         For details see the notes `arXiv:1910.13970 <https://arxiv.org/abs/1910.13970>`_.
 
@@ -1395,8 +1397,8 @@ class MCSamples(Chains):
             if (
                 (use_2D_Neff if use_2D_Neff is not None else self.use_effective_samples_2D)
                 and abs(corr) < 0.999
-                and parx.N_eff_kde_width
-                and pary.N_eff_kde_width
+                and getattr(parx, "N_eff_kde_width", None)
+                and getattr(pary, "N_eff_kde_width", None)
             ):
                 # Pairs of samples only contribute if close in both parameters, so N_eff can be larger than in 1D.
                 # Only depends weakly on kernel width, so good enough to use 1D widths with scaling to 2D.
@@ -1497,7 +1499,7 @@ class MCSamples(Chains):
             if boundary_correction_order is None:
                 boundary_correction_order = self.boundary_correction_order
             # Rule of thumb does not account for the shape or boundaries, so use it as starting point to optimize
-            scale = self._optimizeBandwidthScale2D(
+            hx, hy, c = self._optimizeBandwidth2D(
                 parx,
                 pary,
                 paramx,
@@ -1511,12 +1513,10 @@ class MCSamples(Chains):
                 mult_bias_correction_order,
                 mask_function,
             )
-            hx *= scale
-            hy *= scale
-            logging.debug("hx/sig, hy/sig, corr, scale =%s, %s, %s, %s", hx / parx.err, hy / pary.err, c, scale)
+            logging.debug("optimized hx/sig, hy/sig, corr =%s, %s, %s", hx / parx.err, hy / pary.err, c)
         return hx, hy, c
 
-    def _optimizeBandwidthScale2D(
+    def _optimizeBandwidth2D(
         self,
         parx,
         pary,
@@ -1531,7 +1531,7 @@ class MCSamples(Chains):
         mult_bias_correction_order,
         mask_function=None,
     ):
-        # Get optimal scaling of the bandwidth matrix. For speed use only enough bins to resolve the kernel.
+        # Get optimized bandwidth matrix. For speed use only enough bins to resolve the kernel.
         x, y = self.samples[:, paramx], self.samples[:, paramy]
         ranges = [self._binSamples(param[:1], par, 2)[1] for param, par in ((x, parx), (y, pary))]
         width = min(hx / ranges[0], hy / ranges[1]) * np.sqrt(1 - corr**2)
@@ -1541,29 +1541,50 @@ class MCSamples(Chains):
         bins, _ = self._make2Dhist(ixs, iys, num_bins, num_bins)
         rx, ry = hx / finewidthx, hy / finewidthy
         widths = np.outer(self._getEdgeWeights(pary, num_bins), self._getEdgeWeights(parx, num_bins))
+        max_width = max(0.3 * num_bins, rx, ry)
 
-        def smooth(hist, scale):
+        cached_mask = None
+        if mask_function:
+            # may be slow, so only call once with largest padding needed
+            pad = round(2.5 * max_width) + 1
+            full_mask = np.ones((num_bins + 2 * pad, num_bins + 2 * pad))
+            mask_function(xbinmin - pad * finewidthx, ybinmin - pad * finewidthy, finewidthx, finewidthy, full_mask)
+
+            def cached_mask(_minx, _miny, _stepx, _stepy, mask):
+                offset = pad - (mask.shape[0] - num_bins) // 2
+                mask *= full_mask[offset : offset + mask.shape[0], offset : offset + mask.shape[1]]
+
+        def smooth(hist, _rx, _ry, _corr):
             density = self._smooth2DBins(
                 hist,
                 parx,
                 pary,
-                rx * scale,
-                ry * scale,
-                corr,
+                _rx,
+                _ry,
+                _corr,
                 boundary_correction_order,
                 mult_bias_correction_order,
-                mask_function,
+                cached_mask,
                 (xbinmin, ybinmin, finewidthx, finewidthy),
             )[0]
             return widths * density
 
-        variance = kde.multiplicative_bias_variance_factor(mult_bias_correction_order, 2)
-        variance /= N_eff * rx * ry * np.sqrt(1 - corr**2)
+        variance = kde.multiplicative_bias_variance_factor(mult_bias_correction_order, 2) / N_eff
         try:
-            return kde.optimize_bandwidth_scale(bins, smooth, variance, dim=2, max_scale=0.2 * num_bins / max(rx, ry))
+            scale = kde.optimize_bandwidth_scale(
+                bins,
+                lambda hist, scl: smooth(hist, rx * scl, ry * scl, corr),
+                variance / (rx * ry * np.sqrt(1 - corr**2)),
+                dim=2,
+                max_scale=max_width / max(rx, ry),
+            )
+            rx, ry, corr = kde.optimize_bandwidth_matrix(
+                bins, smooth, variance, rx * scale, ry * scale, corr, max_width
+            )
+            return rx * finewidthx, ry * finewidthy, corr
         except kde.KDEError as e:
             logging.warning("Using rule of thumb bandwidth for %s, %s: %s", parx.name, pary.name, e)
-            return 1.0
+            return hx, hy, corr
 
     def _initParamRanges(self, j, paramConfid=None):
         if isinstance(j, str):

@@ -98,7 +98,12 @@ def multiplicative_bias_variance_factor(order, dim=1):
     )
 
 
-def optimize_bandwidth_scale(bins, smooth, variance, dim=1, max_scale=None, iterations=2):
+def _normalized(density):
+    density = np.maximum(density, 0)
+    return density / np.sum(density)
+
+
+def optimize_bandwidth_scale(bins, smooth, variance, dim=1, max_scale=None, iterations=1):
     """
     Get scaling of an approximate bandwidth to minimize the estimated mean integrated squared error (MISE) for any
     density estimator, given how it acts on binned samples. The bias is estimated from the change when the estimator is
@@ -113,30 +118,93 @@ def optimize_bandwidth_scale(bins, smooth, variance, dim=1, max_scale=None, iter
     :param iterations: number of times to update the pilot density
     :return: optimal scaling
     """
-    scales = np.geomspace(0.45, 3.2, 11)
+    step = np.log(3.2 / 0.45) / 10
+    scales = np.exp(step * np.arange(-4, 7))
     if max_scale is not None:
         scales = scales[scales <= max_scale]
         if len(scales) < 3:
             return min(1.0, max_scale)
 
-    def normalized(density):
-        density = np.maximum(density, 0)
-        return density / np.sum(density)
+    def error(index, pilot, cache):
+        if index not in cache:
+            x = scales[index]
+            cache[index] = np.sum((_normalized(smooth(pilot, x)) - pilot) ** 2) + variance / x**dim
+            if not np.isfinite(cache[index]):
+                raise KDEError("bandwidth optimization failed")
+        return cache[index]
 
     scale = 1.0
     for _ in range(iterations):
-        pilot = normalized(smooth(bins, scale))
-        mise = np.array([np.sum((normalized(smooth(pilot, x)) - pilot) ** 2) + variance / x**dim for x in scales])
-        if not np.all(np.isfinite(mise)):
-            raise KDEError("bandwidth optimization failed")
-        i = np.argmin(mise)
+        args = _normalized(smooth(bins, scale)), {}
+        # go downhill from the current value
+        i = int(np.argmin(np.abs(np.log(scales / scale))))
+        for direction in (1, -1):
+            while 0 <= i + direction < len(scales) and error(i + direction, *args) < error(i, *args):
+                i += direction
         scale = scales[i]
         if 0 < i < len(scales) - 1:
             # quadratic interpolation (in uniformly-spaced log scale)
-            left, mid, right = mise[i - 1 : i + 2]
+            left, mid, right = error(i - 1, *args), error(i, *args), error(i + 1, *args)
             if left + right > 2 * mid:
-                scale *= (scales[1] / scales[0]) ** ((left - right) / (left + right - 2 * mid) / 2)
+                scale *= np.exp(step * (left - right) / (left + right - 2 * mid) / 2)
     return scale
+
+
+def optimize_bandwidth_matrix(bins, smooth, variance, rx, ry, corr, max_width, min_width=0.8, sweeps=2):
+    """
+    Optimize shape and scale of a 2D bandwidth matrix, minimizing the estimated mean integrated squared error as for
+    :func:`optimize_bandwidth_scale`, starting from an approximate solution that is also used for the pilot density.
+
+    :param bins: 2D array of binned sample weights
+    :param smooth: function smooth(bins, rx, ry, corr) giving the expected number in each bin
+    :param variance: integrated variance of the density estimate for kernel with unit determinant
+    :param rx: starting x width, in units of the bin width
+    :param ry: starting y width, in units of the bin width
+    :param corr: starting correlation
+    :param max_width: maximum value of rx and ry
+    :param min_width: smallest width of the kernel in any direction
+    :param sweeps: maximum number of times to update each parameter in turn
+    :return: rx, ry, corr
+    """
+    pilot = _normalized(smooth(bins, rx, ry, corr))
+
+    # use log scale, log axis ratio and Fisher-transformed correlation, so symmetric under swapping or flipping axes
+    def widths(p):
+        return np.exp(p[0] + p[1]), np.exp(p[0] - p[1]), np.tanh(p[2])
+
+    def error(p):
+        x, y, c = widths(p)
+        det = x * y * np.sqrt(1 - c**2)
+        major_axis = np.sqrt((x**2 + y**2 + np.sqrt((x**2 - y**2) ** 2 + (2 * c * x * y) ** 2)) / 2)
+        if max(x, y) > max_width or det / major_axis < min_width:
+            return np.inf
+        return np.sum((_normalized(smooth(pilot, x, y, c)) - pilot) ** 2) + variance / det
+
+    params = np.array([np.log(rx * ry) / 2, np.log(rx / ry) / 2, np.arctanh(corr)])
+    best = start = error(params)
+    if not np.isfinite(start):
+        return rx, ry, corr
+    steps = np.array([0.15, 0.25, 0.3])
+    for _ in range(sweeps):
+        last = best
+        for i in (2, 1, 0):
+            offset = np.zeros(3)
+            offset[i] = steps[i]
+            left, right = error(params - offset), error(params + offset)
+            mid = best
+            trials = {-1.0: left, 1.0: right}
+            if np.isfinite(left + right) and left + right > 2 * mid:
+                shift = np.clip((left - right) / (left + right - 2 * mid) / 2, -2, 2)
+                if abs(shift) > 0.1:
+                    trials[shift] = error(params + shift * offset)
+            shift = min(trials, key=trials.get)
+            if trials[shift] < best:
+                best = trials[shift]
+                params = params + shift * offset
+        steps = steps * 0.6
+        if best > last * 0.99:
+            break
+    return widths(params)
 
 
 def bin_samples(samples, range_min=None, range_max=None, nbins=2046, edge_fac=0.1):
