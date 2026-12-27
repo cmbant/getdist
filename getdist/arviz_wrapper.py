@@ -1,8 +1,15 @@
-import arviz as az
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import numpy as np
-from arviz.labels import BaseLabeller
 
 from getdist import MCSamples
+
+if TYPE_CHECKING:
+    # InferenceData is replaced by xarray's DataTree from ArviZ 1.0; both can be used here
+    import arviz as az
+    from arviz.labels import BaseLabeller
 
 
 def _escape_latex_text_for_subscript(text: str) -> str:
