@@ -168,6 +168,21 @@ class PlotRegressionTest(unittest.TestCase):
             g.plots_2d([self.s1, other], param_pairs=pairs, line_offset=offset, colors=["green", "purple"])
             colors = [matplotlib.colors.to_hex(line.get_color()) for line in g.legend.get_lines()]
             self.assertEqual(colors, ["#008000", "#800080"])
+        g = plots.get_single_plotter()
+        g.settings.legend_colored_text = True
+        g.plot_2d([other, self.s1, self.s2], "a1", "a2", colors=["red", "green", "blue"])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            legend = g.add_legend(["other", "A", "B"])
+        self.assertEqual([(t.get_text(), t.get_color()) for t in legend.get_texts()], [("A", "green"), ("B", "blue")])
+        # repeated plot indices
+        for offsets in [(0, 0), (1, 1), (2, 1)]:
+            g = plots.get_single_plotter()
+            for samples, offset, color in zip([self.s1, self.s2], offsets, ["red", "green"]):
+                g.plot_2d(samples, "a1", "a2", line_offset=offset, colors=[color])
+            legend = g.add_legend(["A", "B"], line_offset=min(offsets))
+            colors = [matplotlib.colors.to_hex(line.get_color()) for line in legend.get_lines()]
+            self.assertEqual(colors, ["#ff0000", "#008000"])
         # gap in the plot indices
         g = plots.get_single_plotter()
         g.plot_2d(self.s1, "a1", "a2", colors=["green"])

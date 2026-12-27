@@ -2195,10 +2195,10 @@ class GetDistPlotter(_BaseObject):
                 lines.append(matplotlib.lines.Line2D([0, 1], [0, 1], **args))
         else:
             lines = self.contours_added
-            # plot index of each contour, or just the order if reused by separate plots on the same axes
+            # plot index of each contour, or counting from the first if reused by separate plots on the same axes
             plotnos = self._contour_plotnos[: len(lines)]
             if plotnos != sorted(set(plotnos)):
-                plotnos = list(range(len(lines)))
+                plotnos = [plotnos[0] + i for i in range(len(lines))]
             for i, contour in enumerate(lines):
                 if contour is None:
                     # for things that only appear in 1D plots
@@ -2266,9 +2266,9 @@ class GetDistPlotter(_BaseObject):
             for rect in self.legend.get_patches():
                 rect.set_edgecolor(rect.get_facecolor())
         if colored_text:
-            for h, text in zip(self.legend.legend_handles, self.legend.get_texts()):
-                if h is None:
-                    continue
+            # contours that could not be plotted have no handle or text
+            handles = [h for h in self.legend.legend_handles if h is not None]
+            for h, text in zip(handles, self.legend.get_texts()):
                 h.set_visible(False)
                 if isinstance(h, matplotlib.lines.Line2D):
                     c = h.get_color()
