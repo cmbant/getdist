@@ -266,6 +266,28 @@ class GetDistTest(unittest.TestCase):
         self.assertAlmostEqual(mean, meanChains)
         self.assertAlmostEqual(mean, float(np.mean(fromChains["x"])))
 
+    def testMixtureMoments(self):
+        from getdist.gaussian_mixtures import Mixture1D, MixtureND
+
+        means, covs, weights = [[0, 0], [1, 2]], [[[1, 0.8], [0.8, 1]], [[1, -0.5], [-0.5, 2]]], [0.8, 0.2]
+        mixture = MixtureND(means, covs, weights, names=["a", "b"])
+        np.testing.assert_allclose(mixture.total_mean, [0.2, 0.4])
+        # weighted covariances, plus 0.8 * 0.2 * outer(d, d) with d = [1, 2] the separation of the means
+        np.testing.assert_allclose(mixture.total_cov, [[1.16, 0.86], [0.86, 1.84]])
+        np.testing.assert_allclose(Mixture1D([-3, 3], [1, 1]).total_cov, [[10]])
+        cond = mixture.conditionalMixture(["b"], [1.5])
+        marge = mixture.marginalizedMixture(["b"])
+        for a in [-1, 0.3, 2]:
+            self.assertAlmostEqual(mixture.pdf([a, 1.5]), marge.pdf([1.5]) * cond.pdf([a]))
+
+        unused = MixtureND([[0, 0], [5, 60]], [np.eye(2)] * 2, [1, 0], names=["a", "b"])
+        np.testing.assert_allclose(unused.conditionalMixture(["b"], [60]).weights, [1, 0])
+
+        limited = MixtureND(means, covs, weights, names=["a", "b"], lims=[[-1, 3], [None, None]])
+        self.assertEqual((limited.getLower("a"), limited.getUpper("a")), (-1, 3))
+        density = limited.density1D("b", no_limit_marge=True)
+        np.testing.assert_allclose(density.P, mixture.density1D("b").P)
+
     def testMixtures(self):
         from getdist.gaussian_mixtures import GaussianND, Mixture2D
 
