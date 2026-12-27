@@ -43,7 +43,7 @@ jobs:
         run: |
           python --version
           pip install .
-          git clone --depth=1 https://github.com/cmbant/getdist_testchains
+          git clone --depth=1 https://github.com/cmbant/getdist_testchains ../getdist_testchains
 
       - name: Install PyMC and ArviZ
         if: matrix.python-version == '3.14'
@@ -63,6 +63,10 @@ jobs:
   other-platforms:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        # stop at the first failing command, also on Windows
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -80,7 +84,7 @@ jobs:
         run: |
           python --version
           pip install .
-          git clone --depth=1 https://github.com/cmbant/getdist_testchains
+          git clone --depth=1 https://github.com/cmbant/getdist_testchains ../getdist_testchains
 
       - name: Run tests
         run: |

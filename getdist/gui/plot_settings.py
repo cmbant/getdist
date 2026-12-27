@@ -31,7 +31,8 @@ def _parse_setting(key, text, default, evaluate):
         if key in _text_settings or default is not None and not is_number and re.match(r"^\w+$", text):
             return text
         raise ValueError(f"Invalid value for {key}: {text}") from e
-    if is_number and value is not None and not isinstance(value, Number):
+    can_be_none = default is None or "rotation" not in key
+    if is_number and not isinstance(value, Number) and not (value is None and can_be_none):
         raise ValueError(f"{key} should be a number: {text}")
     return value
 

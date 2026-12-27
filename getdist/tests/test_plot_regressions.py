@@ -44,6 +44,7 @@ class PlotSettingsTest(unittest.TestCase):
             ("linewidth", "[1, 2]"),
             ("axes_fontsize", "big"),
             ("axis_tick_x_rotation", "vertical"),
+            ("axis_tick_x_rotation", "None"),
             ("colorbar_tick_rotation", "auto"),
             ("subplot_size_ratio", "1/2"),
             ("fig_width_inch", "'4'"),
