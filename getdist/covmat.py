@@ -84,6 +84,7 @@ class CovMat:
         map2 = dict(list(zip(params2, list(range(l2)))))
         covmap = dict(list(zip(list(range(length)), C.paramNames)))
 
+        C.size = length
         C.matrix = np.zeros((length, length))
         for i in range(length):
             for j in range(length):

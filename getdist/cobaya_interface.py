@@ -82,7 +82,7 @@ def MCSamplesFromCobaya(info, collections, name_tag=None, ignore_rows=0, ini=Non
     # Check consistency with info
     info_params = get_info_params(info)
     # if skip burn in *has already been done*
-    skip = info.get(_post, {}).get("skip", 0)
+    skip = (info.get(_post) or {}).get("skip", 0)
     if ignore_rows != 0 and skip != 0:
         logging.warning(
             "You are asking for rows to be ignored (%r), but some (%r) were already ignored in the original chain.",
@@ -100,7 +100,7 @@ def MCSamplesFromCobaya(info, collections, name_tag=None, ignore_rows=0, ini=Non
     names = [p + ("*" if is_derived_param(info_params[p]) else "") for p in columns[2:]]
     labels = [(info_params[p] or {}).get(_p_label, p) for p in columns[2:]]
     ranges = {p: get_range(info_params[p]) for p in info_params}  # include fixed parameters not in columns
-    renames = {p: info_params.get(p, {}).get(_p_renames, []) for p in columns[2:]}
+    renames = {p: (info_params.get(p) or {}).get(_p_renames, []) for p in columns[2:]}
     samples = [c[c.data.columns[2:]].values.astype(np.float64) for c in collections]
     weights = [c[_weight].values.astype(np.float64) for c in collections]
     loglikes = [c[_minuslogpost].values.astype(np.float64) for c in collections]
@@ -153,21 +153,24 @@ def get_info_params(info):
     priors = [_prior_1d_name] + list(info.get(_prior) or [])
     likes = list(info.get(_likelihood))
     # Account for post
-    remove = info.get(_post, {}).get("remove", {})
+    post = info.get(_post) or {}
+    remove = post.get("remove") or {}
     for param in remove.get(_params, []) or []:
         info_params_full.pop(param, None)
     for like in str_to_list(remove.get(_likelihood) or []):
         likes.remove(like)
     for prior in str_to_list(remove.get(_prior)) or []:
         priors.remove(prior)
-    add = info.get(_post, {}).get("add", {})
+    add = post.get("add") or {}
     # Adding derived params and updating 1d priors
-    for param, pinfo in add.get(_params, {}).items():
-        pinfo_old = info_params_full.get(param, {})
-        pinfo_old.update(pinfo)
-        info_params_full[param] = pinfo_old
-    likes += list(add.get(_likelihood, []))
-    priors += list(add.get(_prior, []))
+    for param, pinfo in (add.get(_params) or {}).items():
+        pinfo_old = info_params_full.get(param)
+        if isinstance(pinfo_old, Mapping) and (pinfo is None or isinstance(pinfo, Mapping)):
+            # new dictionary, so as not to change the input info
+            pinfo = {**pinfo_old, **(pinfo or {})}
+        info_params_full[param] = pinfo
+    likes += str_to_list(add.get(_likelihood) or [])
+    priors += str_to_list(add.get(_prior) or [])
     # Add the prior and the likelihood as derived parameters
     info_params_full[_minuslogprior] = {_p_label: r"-\log\pi"}
     for prior in priors:
@@ -202,6 +205,8 @@ def get_range(param_info):
             dist = args.pop(_p_dist, "uniform")
             pdf_dist = getattr(import_module("scipy.stats", dist), dist)
             lims = pdf_dist.interval(1, **args)
+        else:
+            lims = [None, None]
         return lims[0] if lims[0] != -np.inf else None, lims[1] if lims[1] != np.inf else None, periodic
     elif isinstance(value := param_info.get("value", None), Number):
         return float(value), float(value), False
@@ -250,7 +255,8 @@ def get_sampler_key(filename_or_info, default_sampler_for_chain_type="mcmc"):
 
 def get_sampler_type(filename_or_info, default_sampler_for_chain_type="mcmc"):
     sampler = get_sampler_key(filename_or_info, default_sampler_for_chain_type)
-    sampler_type = yaml_file_or_dict(filename_or_info).get(_sampler, {}).get(sampler, {}).get("sampler_type", None)
+    samplers = yaml_file_or_dict(filename_or_info).get(_sampler, {})
+    sampler_type = (samplers.get(sampler) or {}).get("sampler_type", None)
     if sampler_type is None:
         return "nested" if sampler == "polychord" else sampler
     return sampler_type
@@ -261,7 +267,7 @@ def get_sampler_temperature(filename_or_info):
     if _sampler not in info:
         return None
     # post-processed chains have always already been cooled
-    if _post in info:
+    if info.get(_post) is not None:
         return 1
     return (info[_sampler][get_sampler_key(info)] or {}).get("temperature")
 
@@ -271,6 +277,6 @@ def get_sample_label(filename_or_info):
 
 
 def get_burn_removed(filename_or_info):
-    info = get_info_params(filename_or_info)
+    info = yaml_file_or_dict(filename_or_info)
     # if skip burn in *has already been done*
-    return info.get(_post, {}).get("skip", 0)
+    return (info.get(_post) or {}).get("skip", 0)

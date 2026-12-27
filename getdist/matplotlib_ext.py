@@ -1,4 +1,5 @@
 import math
+import re
 from bisect import bisect_left
 
 import numpy as np
@@ -39,6 +40,7 @@ class SciFuncFormatter(ticker.Formatter):
 
 
 _min_label_len_chars = 1.35
+_label_char_re = re.compile(r"[\d.,+\-\u2212]")
 
 
 class BoundedMaxNLocator(ticker.MaxNLocator):
@@ -68,25 +70,16 @@ class BoundedMaxNLocator(ticker.MaxNLocator):
                 locs = locs[:-1]
         return locs
 
+    def _label_chars(self, loc):
+        # number of visible characters, excluding any latex; formatter must have had set_locs called
+        label = _label_char_re.findall(self._formatter(loc))
+        return len(label) - (0.4 if "." in label else 0)
+
     def _get_label_len(self, locs):
         if not len(locs):
             return 0
         self._formatter.set_locs(locs)
-        # get non-latex version of label
-        form = self._formatter.format
-        i = form.index("%")
-        i2 = form.index("f", i)
-        label = form[i : i2 + 1] % locs[0]
-        char_len = len(label)
-        if "." in label:
-            char_len -= 0.4
-        if len(locs) > 1:
-            label = form[i : i2 + 1] % locs[-1]
-            char_len2 = len(label)
-            if "." in label:
-                char_len2 -= 0.4
-            char_len = max(char_len, char_len2)
-
+        char_len = max(self._label_chars(loc) for loc in (locs[0], locs[-1]))
         return max(_min_label_len_chars, char_len * self._font_aspect) * self._char_size_scale
 
     def tick_values(self, vmin, vmax):
@@ -95,8 +88,10 @@ class BoundedMaxNLocator(ticker.MaxNLocator):
         # Also account for tick labels with aspect ratio > 3 (default often-violated heuristic)
         # - use better heuristic based on number of characters in label and typical font aspect ratio
 
+        if vmin > vmax:
+            vmin, vmax = vmax, vmin
         axes = self.axis.axes
-        tick = self.axis._get_tick(True)
+        tick = self.axis.get_major_ticks(1)[0]
         rotation = tick._labelrotation[1]
 
         if isinstance(self.axis, YAxis):

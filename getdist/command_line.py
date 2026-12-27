@@ -8,7 +8,7 @@ from getdist import IniFile, MCSamples, chains
 
 
 def runScript(fname):
-    subprocess.Popen(["python", fname])
+    subprocess.Popen([sys.executable, fname])
 
 
 # noinspection PyUnboundLocalVariable,PyProtectedMember
@@ -46,7 +46,9 @@ def getdist_script(args, exit_on_error=True):
         for ending in [".paramnames", "updated.yaml"]:
             for f in glob.glob(chain_root + ending):
                 fileargs = copy.copy(args)
-                fileargs.chain_root = f.replace(ending, "")
+                fileargs.chain_root = f.removesuffix(ending)
+                if ending == "updated.yaml":
+                    fileargs.chain_root = fileargs.chain_root.rstrip("_.")
                 getdist_script(fileargs)
         return
 
@@ -77,9 +79,7 @@ def getdist_script(args, exit_on_error=True):
     rootname = os.path.basename(in_root)
 
     if args.ignore_rows is not None:
-        ignorerows = args.ignore_rows
-    else:
-        ignorerows = ini.float("ignore_rows", 0.0)
+        ini.params["ignore_rows"] = args.ignore_rows
 
     samples_are_chains = ini.bool("samples_are_chains", True)
 
@@ -87,6 +87,10 @@ def getdist_script(args, exit_on_error=True):
 
     # Create instance of MCSamples
     mc = MCSamples(in_root, ini=ini, files_are_chains=samples_are_chains, paramNamesFile=paramnames)
+
+    if args.ignore_rows is not None:
+        # explicit request also overrides any chain-specific settings
+        mc._setBurnOptions(ini)
 
     if ini.bool("adjust_priors", False) or ini.bool("map_params", False):
         do_error(
@@ -158,7 +162,10 @@ def getdist_script(args, exit_on_error=True):
 
     mc.loadChains(in_root, chain_files)
 
-    mc.removeBurnFraction(ignorerows)
+    # any integer number of rows is already skipped by loadChains
+    if mc.ignore_frac:
+        mc.removeBurnFraction(mc.ignore_frac)
+    ignorerows = mc.ignore_frac or mc.ignore_lines
     if chains.print_load_details:
         if ignorerows:
             doprint(f"Removed {ignorerows} as burn in")
@@ -365,7 +372,7 @@ def getdist_streamlit():
 
     from getdist import gui
 
-    if importlib.util.find_spec("portalocker") is None:
+    if importlib.util.find_spec("streamlit") is None:
         print("Please pip install streamlit first")
         return
     path = os.path.join(os.path.dirname(gui.__file__), "streamlit_app.py")

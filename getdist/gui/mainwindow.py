@@ -28,7 +28,6 @@ except ImportError as _e:
     print("E.g. make and use a new environment")
     print("conda create -n pyside python=3.12 scipy matplotlib")
     print("then after activating pyside environment 'pip install PySide6'.")
-    print("or in the global environment install pyside6 by 'pip install PySide6 --break-system-packages'")
     print("There are also pre-built GUI apps on the GitHub Releases page")
 
     sys.exit(1)
@@ -477,7 +476,7 @@ class MainWindow(QMainWindow):
 
         self.selectAllY = QCheckBox("Select All", self.selectWidget)
         self.selectAllY.setCheckState(Qt.Unchecked)
-        self.selectAllX.clicked.connect(self.statusSelectAllY)
+        self.selectAllY.clicked.connect(self.statusSelectAllY)
 
         self.toggleFilled = QRadioButton("Filled")
         self.toggleLine = QRadioButton("Line")
@@ -900,22 +899,17 @@ class MainWindow(QMainWindow):
         try:
             samples = self.getSamples(rootname)
             pars = self.getXParams()
-            ignore_unknown = False
             if len(pars) < 1:
                 pars = self.getXParams(fulllist=True)
-                # If no parameters selected, it shouldn't fail if some sample is missing
-                # parameters present in the first one
-                ignore_unknown = True
             if len(pars) < 1:
                 raise GuiSelectionError("Select one or more parameters first")
             # Add renames to match parameter across samples
             renames = self.paramNames.getRenames(keep_empty=True)
-            pars = [
-                getattr(samples.paramNames.parWithName(p, error=not ignore_unknown, renames=renames), "name", None)
-                for p in pars
-            ]
-            while None in pars:
-                pars.remove(None)
+            # Skip parameters that are not in the highlighted chain
+            pars = [samples.paramNames.parWithName(p, renames=renames) for p in pars]
+            pars = [p.name for p in pars if p is not None]
+            if not pars:
+                raise GuiSelectionError(f"{rootname} does not have any of the selected parameters")
             self.showMessage("Generating table....")
             cols = len(pars) // 20 + 1
             tables = [
@@ -943,7 +937,7 @@ class MainWindow(QMainWindow):
     def changed_settings(self):
         changed = {}
         for key, value in self.current_settings.params.items():
-            if self.default_settings.params[key] != value:
+            if self.default_settings.params.get(key) != value:
                 changed[key] = value
         return changed
 
@@ -1066,7 +1060,7 @@ class MainWindow(QMainWindow):
             if self.custom_plot_settings:
                 for key, value in self.custom_plot_settings.items():
                     if isinstance(value, str):
-                        value = '"' + value + '"'
+                        value = repr(value)
                     script_set = f"g.settings.{key} ="
                     script_line = f"{script_set} {value}"
                     last = None
@@ -1712,7 +1706,7 @@ class MainWindow(QMainWindow):
             if self.custom_plot_settings:
                 for key, value in self.custom_plot_settings.items():
                     if isinstance(value, str):
-                        value = '"' + value + '"'
+                        value = repr(value)
                     script += f"g.settings.{key} = {value}\n"
 
             if len(roots) < 3:
@@ -2018,11 +2012,11 @@ class MainWindow(QMainWindow):
                 # Comment line which produces export to PDF
                 script_exec = script_exec.replace("g.export", "#g.export")
 
-            globaldic = {}
-            localdic = {}
-            exec(script_exec, globaldic, localdic)
+            # single dictionary, so that any functions in the script can access imports and variables
+            script_vars = {"__name__": "__main__"}
+            exec(script_exec, script_vars)
 
-            for v in localdic.values():
+            for v in script_vars.values():
                 if isinstance(v, plots.GetDistPlotter):
                     self.updateScriptPreview(v)
                     break
@@ -2042,7 +2036,7 @@ class MainWindow(QMainWindow):
             self.showMessage()
 
     def updateScriptPreview(self, plotter, clipboard=False):
-        if plotter.fig is None:
+        if plotter is None or plotter.fig is None:
             return
 
         if not clipboard:

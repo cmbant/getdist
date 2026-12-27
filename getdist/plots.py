@@ -258,7 +258,7 @@ class GetDistPlotSettings(_BaseObject):
             else:
                 return max(5, var + self.scaling_factor * (ax_size - self.scaling_reference_size))
         else:
-            return var + 2 * (self.scaling_max_axis_size - self.scaling_reference_size)
+            return var + self.scaling_factor * (self.scaling_max_axis_size - self.scaling_reference_size)
 
     def scaled_linewidth(self, ax_size, linewidth):
         linewidth = linewidth or self.linewidth
@@ -514,10 +514,12 @@ class MCSampleAnalysis(_BaseObject):
             raise GetDistPlotError("MixtureND is a distribution not a set of samples")
         elif not isinstance(root, str):
             raise GetDistPlotError("Root names must be strings (or MCSamples instances)")
-        if root in self.mcsamples and cache:
-            return self.mcsamples[root]
         if os.path.isabs(root):
             file_root = root
+        if root in self.mcsamples and cache:
+            cached = self.mcsamples[root]
+            if not file_root or cached.root and os.path.abspath(cached.root) == os.path.abspath(file_root):
+                return cached
         job_item = None
         if self.chain_settings_have_priority:
             dist_settings = dict(settings) if settings else {}
@@ -551,8 +553,12 @@ class MCSampleAnalysis(_BaseObject):
             dist_settings.update(self.ini.params)
             if settings:
                 dist_settings.update(settings)
-        self.mcsamples[root] = loadMCSamples(file_root, self.ini, job_item, settings=dist_settings)
-        return self.mcsamples[root]
+        samples = loadMCSamples(file_root, self.ini, job_item, settings=dist_settings)
+        if root in self.mcsamples:
+            # clear densities cached for previously loaded samples
+            self.remove_root(root)
+        self.mcsamples[root] = samples
+        return samples
 
     def add_roots(self, roots):
         """
@@ -578,7 +584,11 @@ class MCSampleAnalysis(_BaseObject):
                     file_root.root, os.path.normpath(os.path.join(file_root.path, file_root.root))
                 )
         else:
-            return self.samples_for_root(os.path.basename(file_root), file_root)
+            root = os.path.basename(file_root)
+            if root == file_root and root in self.mcsamples:
+                # name without path, already loaded
+                return self.mcsamples[root]
+            return self.samples_for_root(root, file_root)
 
     def remove_root(self, root):
         """
@@ -750,8 +760,8 @@ class GetDistPlotter(_BaseObject):
             plotter.settings.scaling = scaling
         if width_inch:
             plotter.settings.fig_width_inch = width_inch
-            if not kwargs.get("settings") and rc_sizes:
-                plotter.settings.rc_sizes()
+        if not kwargs.get("settings") and rc_sizes:
+            plotter.settings.rc_sizes()
         return plotter
 
     def __del__(self):
@@ -769,6 +779,7 @@ class GetDistPlotter(_BaseObject):
         self.extra_artists = []
         self.contours_added = []
         self.lines_added = {}
+        self._contour_plotnos = []
         self.param_name_sets = {}
         self.param_bounds_sets = {}
         if close_existing and self.fig:
@@ -802,12 +813,10 @@ class GetDistPlotter(_BaseObject):
         :return: The updated dict of arguments.
         """
         if isinstance(self.settings.plot_args, Mapping):
-            args = self.settings.plot_args
+            args = dict(self.settings.plot_args)
         elif isinstance(self.settings.plot_args, (list, tuple)):
             if len(self.settings.plot_args) > plotno:
-                args = self.settings.plot_args[plotno]
-                if args is None:
-                    args = {}
+                args = dict(self.settings.plot_args[plotno] or {})
             else:
                 args = {}
         elif not self.settings.plot_args:
@@ -995,7 +1004,10 @@ class GetDistPlotter(_BaseObject):
         :return: min, max for the plotted density
         """
         param = self._check_param(root, param)
-        ax = self.get_axes(ax, pars=(param,))
+        ax = self.get_axes(ax)
+        if getattr(ax, "getdist_params", None) is None:
+            # otherwise keep existing names, since param has the name used by this root
+            ax.getdist_params = (param,)
         normalized = normalized if normalized is not None else self.settings.norm_1d_density
         if isinstance(root, MixtureND):
             density = root.density1D(param.name)
@@ -1008,6 +1020,7 @@ class GetDistPlotter(_BaseObject):
 
         title_limit = title_limit if title_limit is not None else self.settings.title_limit
         if normalized:
+            density = copy.copy(density)
             density.normalize()
 
         kwargs = self._get_line_styles(plotno, **kwargs)
@@ -1053,6 +1066,13 @@ class GetDistPlotter(_BaseObject):
         :return: bounds (from :func:`~.densities.GridDensity.bounds`) of density
         """
         return self.add_2d_contours(None, density=density, **kwargs)
+
+    def _add_contour_proxy(self, plotno):
+        # add empty entry to contours_added, returning its index
+        del self._contour_plotnos[len(self.contours_added) :]
+        self._contour_plotnos.append(plotno)
+        self.contours_added.append(None)
+        return len(self.contours_added) - 1
 
     def _is_color_like(self, color):
         try:
@@ -1110,7 +1130,9 @@ class GetDistPlotter(_BaseObject):
         ax = self.get_axes(ax)
         if density is None:
             param1, param2 = self.get_param_array(root, param_pair or [param1, param2])
-            ax.getdist_params = (param1, param2)
+            if plotno == 0 or getattr(ax, "getdist_params", None) is None:
+                # otherwise keep existing names, since later roots can use different names
+                ax.getdist_params = (param1, param2)
             if mask_function is not None:
                 samples = self.samples_for_root(root)
                 density = samples.get2DDensityGridData(
@@ -1128,7 +1150,7 @@ class GetDistPlotter(_BaseObject):
                 )
             if density is None:
                 if add_legend_proxy:
-                    self.contours_added.append(None)
+                    self._add_contour_proxy(plotno)
                 return None
         if alpha is None:
             alpha = self._get_alpha_2d(plotno, **kwargs)
@@ -1141,12 +1163,17 @@ class GetDistPlotter(_BaseObject):
             contour_levels = density.contours
 
         if add_legend_proxy:
-            proxy_ix = len(self.contours_added)
-            self.contours_added.append(None)
-        elif None in self.contours_added and self.contours_added.index(None) == plotno:
-            proxy_ix = plotno
+            proxy_ix = self._add_contour_proxy(plotno)
         else:
-            proxy_ix = -1
+            # use for legend if there was no contour to add for the same plot index before
+            proxy_ix = next(
+                (
+                    i
+                    for i, (index, contour) in enumerate(zip(self._contour_plotnos, self.contours_added))
+                    if index == plotno and contour is None
+                ),
+                -1,
+            )
 
         def clean_args(_args):
             return {k: v for k, v in _args.items() if k not in ("color", "ls", "lw")}
@@ -1207,9 +1234,7 @@ class GetDistPlotter(_BaseObject):
                 else:  # matplotlib 3.8+
                     cs.set_dashes([(0, dashes)] * len(cs.levels))
             if proxy_ix >= 0:
-                line = matplotlib.lines.Line2D(
-                    [0, 1], [0, 1], ls=linestyles[0], lw=lws, color=cols[0], alpha=args.get("alpha")
-                )
+                line = matplotlib.lines.Line2D([0, 1], [0, 1], ls=linestyles[0], lw=lws, color=cols[0], alpha=alpha)
                 if dashes:
                     line.set_dashes(dashes)
                 self.contours_added[proxy_ix] = line
@@ -1486,6 +1511,7 @@ class GetDistPlotter(_BaseObject):
             line_args = [{}] * nroots
         elif isinstance(line_args, Mapping):
             line_args = [line_args] * nroots
+        line_args = list(line_args)
         if len(line_args) < nroots:
             line_args += [{}] * (nroots - len(line_args))
         colors = self._get_color_at_index(kwargs.get("colors"))
@@ -1672,7 +1698,7 @@ class GetDistPlotter(_BaseObject):
         no_ylabel=False,
         no_ytick=False,
         no_zero=False,
-        normalized=False,
+        normalized=None,
         param_renames=None,
         ax=None,
         **kwargs,
@@ -1723,6 +1749,8 @@ class GetDistPlotter(_BaseObject):
 
         """
         roots = makeList(roots)
+        if normalized is None:
+            normalized = self.settings.norm_1d_density
         ax = self.get_axes(ax, pars=(param,))
         plotparam = None
         plotroot = None
@@ -1896,7 +1924,7 @@ class GetDistPlotter(_BaseObject):
         :param ny: optional specified number of rows
         :return: n_cols, n_rows
         """
-        plot_col = nx or round(np.sqrt(nplot / 1.4))
+        plot_col = nx or (-(-nplot // ny) if ny else round(np.sqrt(nplot / 1.4)))
         plot_row = ny or (nplot + plot_col - 1) // plot_col
         return plot_col, plot_row
 
@@ -1963,52 +1991,98 @@ class GetDistPlotter(_BaseObject):
         :return: list of :class:`~.paramnames.ParamInfo` instances for the parameters
         """
         root, roots = (roots[0], roots) if isinstance(roots, (list, tuple)) else (roots, [roots])
-        if hasattr(root, "param_names"):
-            names = root.param_names
-        elif hasattr(root, "paramNames"):
-            names = root.paramNames
-        elif hasattr(root, "names"):
-            names = ParamNames(names=root.names, default=getattr(root, "dim", 0))
-        else:
-            names = self.param_names_for_root(root)
+        names = self._param_names_of(root)
 
-        if params is None or len(params) == 0:
+        if params is None:
             return names.names
+        params = [params] if isinstance(params, str) and params else list(params)
+        if not params:
+            return names.names
+        params = self._expand_globs(roots, params, renames)
+        is_param_info = [isinstance(param, ParamInfo) for param in params]
         # Fail only for parameters for which a string was passed
-        if isinstance(params, str):
-            return names.parsWithNames(params, error=True, renames=renames)
+        error = [not a for a in is_param_info]
+        # Add renames of given ParamInfo's to the renames dict
+        renames_from_param_info = {
+            param.name: getattr(param, "renames", []) for i, param in enumerate(params) if is_param_info[i]
+        }
+        if renames:
+            renames = mergeRenames(renames, renames_from_param_info)
         else:
-            is_param_info = [isinstance(param, ParamInfo) for param in params]
-            error = [not a for a in is_param_info]
-            # Add renames of given ParamInfo's to the renames dict
-            renames_from_param_info = {
-                param.name: getattr(param, "renames", []) for i, param in enumerate(params) if is_param_info[i]
-            }
-            if renames:
-                renames = mergeRenames(renames, renames_from_param_info)
+            renames = renames_from_param_info
+        params_names = [getattr(param, "name", param) for param in params]
+        old = [(old if isinstance(old, ParamInfo) else ParamInfo(old)) for old in params]
+
+        if len(roots) == 1:
+            return [
+                new or old for new, old in zip(names.parsWithNames(params_names, error=error, renames=renames), old)
+            ]
+        # check if requesting parameter that is not in the first root
+        has_names = [i for i, param_name in enumerate(params_names) if names.parWithName(param_name, renames=renames)]
+        not_names = [i for i in range(len(params)) if i not in has_names]
+        if not not_names:
+            return names.parsWithNames(params_names, renames=renames)
+
+        first_params = names.parsWithNames([params_names[i] for i in has_names], renames=renames)
+        extra_params = self.get_param_array(roots[1:], [params[i] for i in not_names], renames)
+        result = list(params)
+        for i, j in enumerate(has_names):
+            result[j] = first_params[i]
+        for i, j in enumerate(not_names):
+            result[j] = extra_params[i]
+        return result
+
+    def _param_names_of(self, root):
+        # get ParamNames for root name, samples, or other density object with parameter names
+        if hasattr(root, "param_names"):
+            return root.param_names
+        elif hasattr(root, "paramNames"):
+            return root.paramNames
+        elif hasattr(root, "names"):
+            return ParamNames(names=root.names, default=getattr(root, "dim", 0))
+        else:
+            return self.param_names_for_root(root)
+
+    def _expand_globs(self, roots, params, renames=None):
+        # Expand patterns in list of parameters to matches from any of the roots, not repeating other parameters
+        def is_glob(param):
+            return isinstance(param, str) and ("*" in param or "?" in param)
+
+        def known_names(param):
+            name = getattr(param, "name", param)
+            return {name, *getattr(param, "renames", []), *makeList((renames or {}).get(name, []))}
+
+        if not any(is_glob(param) for param in params):
+            return params
+        root_names = [self._param_names_of(root) for root in roots]
+        used = set()
+
+        def add_used(param):
+            # include all the names the same parameter has in any of the roots
+            same = known_names(param)
+            count = 0
+            while count != len(same):
+                count = len(same)
+                for names in root_names:
+                    for par in names.names:
+                        if not same.isdisjoint(known_names(par)):
+                            same |= known_names(par)
+            used.update(same)
+
+        for param in params:
+            if not is_glob(param):
+                add_used(param)
+        result = []
+        for param in params:
+            if is_glob(param):
+                for names in root_names:
+                    for match in names.getMatches(param):
+                        if used.isdisjoint(known_names(match)):
+                            add_used(match)
+                            result.append(match)
             else:
-                renames = renames_from_param_info
-            params_names = [getattr(param, "name", param) for param in params]
-            old = [(old if isinstance(old, ParamInfo) else ParamInfo(old)) for old in params]
-
-            if len(roots) == 1:
-                return [
-                    new or old for new, old in zip(names.parsWithNames(params_names, error=error, renames=renames), old)
-                ]
-            # check if requesting parameter that is not in the first root
-            has_names = [i for i, param_name in enumerate(params_names) if names.hasParam(param_name)]
-            not_names = [i for i in range(len(params)) if i not in has_names]
-            if not not_names:
-                return names.parsWithNames(params_names, renames=renames)
-
-            first_params = names.parsWithNames([params_names[i] for i in has_names], renames=renames)
-            extra_params = self.get_param_array(roots[1:], [params[i] for i in not_names], renames)
-            result = list(params)
-            for i, j in enumerate(has_names):
-                result[j] = first_params[i]
-            for i, j in enumerate(not_names):
-                result[j] = extra_params[i]
-            return result
+                result.append(param)
+        return result
 
     def _check_param(self, root, param, renames=None):
         """
@@ -2109,25 +2183,30 @@ class GetDistPlotter(_BaseObject):
         lines = []
         if len(self.contours_added) == 0:
             for i in range(len(legend_labels)):
-                args = self.lines_added.get(i)
+                args = self.lines_added.get(i + line_offset)
                 if not args:
                     if not figure:
                         ax_lines = self.get_axes(ax).lines
-                        if len(ax_lines) > i:
-                            lines.append(ax_lines[i])
+                        if len(ax_lines) > i + line_offset:
+                            lines.append(ax_lines[i + line_offset])
                             continue
                     args = self._get_line_styles(i + line_offset)
                 args.pop("filled", None)
                 lines.append(matplotlib.lines.Line2D([0, 1], [0, 1], **args))
         else:
             lines = self.contours_added
+            # plot index of each contour, or counting from the first if reused by separate plots on the same axes
+            plotnos = self._contour_plotnos[: len(lines)]
+            if plotnos != sorted(set(plotnos)):
+                plotnos = [plotnos[0] + i for i in range(len(lines))]
             for i, contour in enumerate(lines):
                 if contour is None:
                     # for things that only appear in 1D plots
-                    args = self.lines_added.get(i)
+                    args = self.lines_added.get(plotnos[i])
                     if args:
                         args.pop("filled", None)
                         lines[i] = matplotlib.lines.Line2D([0, 1], [0, 1], **args)
+            lines = lines[sum(plotno < line_offset for plotno in plotnos) :]
 
         args = kwargs.copy()
         args["ncol"] = legend_ncol
@@ -2187,7 +2266,9 @@ class GetDistPlotter(_BaseObject):
             for rect in self.legend.get_patches():
                 rect.set_edgecolor(rect.get_facecolor())
         if colored_text:
-            for h, text in zip(self.legend.legend_handles, self.legend.get_texts()):
+            # contours that could not be plotted have no handle or text
+            handles = [h for h in self.legend.legend_handles if h is not None]
+            for h, text in zip(handles, self.legend.get_texts()):
                 h.set_visible(False)
                 if isinstance(h, matplotlib.lines.Line2D):
                     c = h.get_color()
@@ -2368,13 +2449,17 @@ class GetDistPlotter(_BaseObject):
             share_y = self.settings.prob_label is not None and nparam > 1
         elif nx is None and len(params) < 6:
             nx = len(params)
+        normalized = kwargs.get("normalized")
+        if self.settings.norm_1d_density if normalized is None else normalized:
+            # different parameters have different scales
+            share_y = False
         plot_col, plot_row = self.make_figure(nparam, nx=nx, sharey=share_y)
         plot_roots = roots
         for i, param in enumerate(params):
             ax = self._subplot_number(
                 i,
                 pars=(param,),
-                sharey=None if (i == 0 or not share_y or self.settings.norm_1d_density) else self.subplots[0, 0],
+                sharey=None if (i == 0 or not share_y) else self.subplots[0, 0],
             )
             if roots_per_param:
                 plot_roots = roots[i]
@@ -2533,7 +2618,7 @@ class GetDistPlotter(_BaseObject):
                 else:
                     ax = self._subplot_number(0)
         if pars is not None and ax is not None:
-            ax.getdist_pars = pars
+            ax.getdist_params = pars
         return ax
 
     def _subplot(self, x, y, pars=None, **kwargs):
@@ -2602,11 +2687,11 @@ class GetDistPlotter(_BaseObject):
         if isinstance(marker_args, (list, tuple)):
             for marker, marker_arg in zip(makeList(markers), marker_args):
                 if color:
-                    marker_arg["color"] = color
+                    marker_arg = dict(marker_arg, color=color)
                 add_proc(marker, ax=ax, **marker_arg)
         else:
             if color:
-                marker_args["color"] = color
+                marker_args = dict(marker_args, color=color)
             add_proc(markers, ax=ax, **marker_args)
 
     # noinspection PyUnboundLocalVariable
@@ -2769,8 +2854,14 @@ class GetDistPlotter(_BaseObject):
         contour_args = self._make_contour_args(
             len(roots), filled=filled, contour_args=contour_args, colors=contour_colors, ls=contour_ls, lws=contour_lws
         )
+        line_colors = [None] * len(roots)
         if line_args is None:
             line_args = def_line_args(contour_args, contour_colors)
+        else:
+            line_colors = [
+                self._get_line_styles(i, **args)["color"]
+                for i, args in enumerate(self._make_line_args(len(roots), line_args=line_args)[: len(roots)])
+            ]
         line_args = self._make_line_args(len(roots), line_args=line_args, ls=contour_ls, lws=contour_lws)
         roots1d = copy.copy(roots)
         if upper_roots is not None:
@@ -2781,6 +2872,18 @@ class GetDistPlotter(_BaseObject):
                 if show and root not in roots1d:
                     roots1d.append(root)
                     line_args.append(arg)
+
+        if plot_3d_with_param is not None:
+            # Set default colors of contours to match the 1D plots and legend
+            for plotno, args in enumerate(contour_args[: len(roots)]):
+                if "color" not in args:
+                    color = line_colors[plotno]
+                    if color is None and args.get("filled"):
+                        color = self._get_color_at_index(self.settings.solid_colors, len(roots) - plotno - 1)
+                    if color is not None:
+                        contour_args[plotno] = {**args, "color": color}
+            # First root is plotted as samples, so contours start from the second
+            contour_args = contour_args[1 : len(roots)]
 
         bottom = len(params) - 1
         for i, param in enumerate(params):
@@ -2927,9 +3030,9 @@ class GetDistPlotter(_BaseObject):
                             contour_args=upper_contour_args,
                         )
                     if marker is not None:
-                        self.add_y_marker(marker, ax=ax, **marker_args)
+                        self._add_marker_list(marker, ax, marker_args, y=True)
                     if marker2 is not None:
-                        self.add_x_marker(marker2, ax=ax, **marker_args)
+                        self._add_marker_list(marker2, ax, marker_args)
                     if upper_label_right and i2 == bottom:
                         ax.yaxis.set_label_position("right")
                         ax.yaxis.set_offset_position("right")
@@ -2958,7 +3061,9 @@ class GetDistPlotter(_BaseObject):
             )
             self.add_colorbar_label(cb, col_param, label_rotation=-self.settings.colorbar_label_rotation)
 
-        labels = self._default_legend_labels(legend_labels, roots1d)
+        labels = self._default_legend_labels(
+            legend_labels, list(roots) + [root for root in upper_roots or [] if root not in roots]
+        )
 
         if (
             not legend_loc
@@ -3154,10 +3259,11 @@ class GetDistPlotter(_BaseObject):
         """
         kwargs = {"orientation": orientation}
         kwargs.update(colorbar_args)
-        cb = self.fig.colorbar(mappable, ax=self.get_axes(ax), **kwargs)
+        orientation = kwargs["orientation"]
+        cb = self.fig.colorbar(self.last_scatter if mappable is None else mappable, ax=self.get_axes(ax), **kwargs)
         cb.set_alpha(1)
         if not ax_args.get("color_label_in_axes"):
-            self.add_colorbar_label(cb, param)
+            self.add_colorbar_label(cb, param, label_rotation=0 if orientation == "horizontal" else None)
         self._set_axis_properties(
             cb.ax.yaxis if orientation == "vertical" else cb.ax.xaxis,
             self.settings.colorbar_tick_rotation or 0,
@@ -3193,7 +3299,7 @@ class GetDistPlotter(_BaseObject):
         :param label_rotation: If set rotates the label (degrees)
         """
 
-        label_rotation = label_rotation or self.settings.colorbar_label_rotation
+        label_rotation = self.settings.colorbar_label_rotation if label_rotation is None else label_rotation
         kwargs = {}
         if label_rotation and (10 < -label_rotation < 170):
             kwargs["va"] = "bottom"
@@ -3267,7 +3373,10 @@ class GetDistPlotter(_BaseObject):
             if hasattr(param, "getDerived"):
                 samples.append(param.getDerived(self._make_param_object(names, pts)))
             else:
-                samples.append(pts[:, names.numberOfName(param.name)])
+                ix = names.numberOfName(param.name)
+                if ix < 0:
+                    raise GetDistPlotError(f"Parameter {param.name} not found in samples for scatter plot")
+                samples.append(pts[:, ix])
         fixed_color = kwargs.get("fixed_color")  # if actually just a plain scatter plot
         if mcsamples:
             # use most samples, but alpha with weight
@@ -3279,7 +3388,7 @@ class GetDistPlotter(_BaseObject):
             filt = weights > max_weight / (100 * dup_fac)
             x = samples[0][filt]
             y = samples[1][filt]
-            z = samples[2][filt]
+            z = samples[2 if len(samples) > 2 else 0][filt]
             # split up high-weighted samples into multiple copies
             weights = weights[filt] / max_weight * dup_fac  # type: ignore
             intweights = np.ceil(weights)
@@ -3434,8 +3543,8 @@ class GetDistPlotter(_BaseObject):
                 **contour_args[i],
             )
             xlims, ylims = self._update_limits(res, xlims, ylims)
+        params = params_for_plots[0]
         if "lims" not in kwargs:
-            params = params_for_plots[0]
             lim1 = self._check_param_ranges(roots[0], params[0].name, xlims[0], xlims[1])
             lim2 = self._check_param_ranges(roots[0], params[1].name, ylims[0], ylims[1])
             kwargs["lims"] = [lim1[0], lim1[1], lim2[0], lim2[1]]
@@ -3659,8 +3768,12 @@ class GetDistPlotter(_BaseObject):
         if not ax:
             if not self.fig:
                 self.make_figure()
-            ax = self._subplot(0, 0, pars=(p.name for p in params[:3]), projection="3d")
-            ax.dist = dist
+            ax = self._subplot(0, 0, pars=tuple(params[:3]), projection="3d")
+            if hasattr(ax, "set_box_aspect"):
+                # ax.dist has no effect in recent matplotlib; the default distance is 10
+                ax.set_box_aspect(None, zoom=10 / dist)
+            else:
+                ax.dist = dist
         pts = []
         for i, (root, alph, mark) in enumerate(extend_list_zip(roots, alpha, marker)):
             pts.append(
@@ -3724,8 +3837,10 @@ class GetDistPlotter(_BaseObject):
         if animate:
             from matplotlib import animation
 
+            azim0 = ax.azim
+
             def rotate(angle):
-                ax.view_init(azim=azim + angle)
+                ax.view_init(elev=elev, azim=azim0 + angle)
 
             # note this is slow in notebook when using low thin factors
             self.fig.rot_animation = animation.FuncAnimation(
@@ -3786,10 +3901,8 @@ class GetDistPlotter(_BaseObject):
         """
         if fname is None:
             fname = os.path.basename(sys.argv[0]).replace(".py", "")
-        if tag:
-            fname += "_" + tag
-        if "." not in fname:
-            fname += "." + getdist.default_plot_output
+        base, ext = os.path.splitext(fname)
+        fname = base + ("_" + tag if tag else "") + (ext or "." + getdist.default_plot_output)
         if adir is not None and os.sep not in fname and "/" not in fname:
             fname = os.path.join(adir, fname)
         adir = os.path.dirname(fname)

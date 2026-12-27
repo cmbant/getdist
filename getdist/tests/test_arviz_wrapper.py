@@ -5,11 +5,12 @@ import numpy as np
 try:
     import pymc as pm
 
-    from getdist.arviz_wrapper import arviz_to_mcsamples
-
     PYMC_AVAILABLE = True
 except ImportError:
     PYMC_AVAILABLE = False
+
+# not inside the try, so that failure to import the wrapper is not silently skipped
+from getdist.arviz_wrapper import arviz_to_mcsamples
 
 
 @unittest.skipUnless(PYMC_AVAILABLE, "PyMC and ArviZ not available")
