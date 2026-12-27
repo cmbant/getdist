@@ -45,6 +45,9 @@ class PlotRegressionTest(unittest.TestCase):
 
         # single pattern, and parameters related through the names in another root
         self.assertEqual([p.name for p in g.get_param_array(roots, "c*")], ["c1", "c2"])
+        # any sequence or iterable of names
+        for params in [("a1", "a2"), np.array(["a1", "a2"]), {"a1": 0, "a2": 1}.keys(), {"a1": 0, "a2": 1}]:
+            self.assertEqual([p.name for p in g.get_param_array(self.s1, params)], ["a1", "a2"])
         x = self.s1.samples[:, :1]
         roots = [MCSamples(samples=x, names=[a], renames={a: b}) for a, b in [("a", "m"), ("x", "m"), ("y", "x")]]
         self.assertEqual([p.name for p in g.get_param_array(roots, ["y", "*"])], ["y"])

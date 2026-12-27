@@ -778,8 +778,8 @@ class GetDistPlotter(_BaseObject):
             close_existing = self.auto_close
         self.extra_artists = []
         self.contours_added = []
-        self._first_contour_plotno = 0
         self.lines_added = {}
+        self._first_contour_plotno = 0
         self.param_name_sets = {}
         self.param_bounds_sets = {}
         if close_existing and self.fig:
@@ -1067,18 +1067,18 @@ class GetDistPlotter(_BaseObject):
         """
         return self.add_2d_contours(None, density=density, **kwargs)
 
-    def _is_color_like(self, color):
-        try:
-            return matplotlib.colors.is_color_like(color)
-        except:
-            return False
-
     def _add_contour_proxy(self, plotno):
         # add empty entry to contours_added, returning its index
         if not self.contours_added:
             self._first_contour_plotno = plotno
         self.contours_added.append(None)
         return len(self.contours_added) - 1
+
+    def _is_color_like(self, color):
+        try:
+            return matplotlib.colors.is_color_like(color)
+        except:
+            return False
 
     def add_2d_contours(
         self,
@@ -1993,7 +1993,7 @@ class GetDistPlotter(_BaseObject):
         if isinstance(params, str) and not ("*" in params or "?" in params):
             return names.parsWithNames(params, error=True, renames=renames)
         else:
-            params = self._expand_globs(roots, makeList(params), renames)
+            params = self._expand_globs(roots, [params] if isinstance(params, str) else list(params), renames)
             is_param_info = [isinstance(param, ParamInfo) for param in params]
             error = [not a for a in is_param_info]
             # Add renames of given ParamInfo's to the renames dict
