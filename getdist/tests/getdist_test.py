@@ -237,6 +237,14 @@ class GetDistTest(unittest.TestCase):
         np.testing.assert_allclose([lim[:2] for lim in limits], [[-0.99446, 0.99446], [-1.95996, 1.95996]], atol=1e-3)
         # limits at the level of the maximum: a single peak, and a flat top
         np.testing.assert_allclose(Density1D(x, gauss).getLimits(0)[:2], [0, 0], atol=1e-3)
+        # should not fail due to rounding errors
+        for sigma in [0.5, 0.6]:
+            np.testing.assert_allclose(
+                Density1D(x, np.exp(-((x / sigma) ** 2) / 2)).getLimits(0)[:2], [0, 0], atol=1e-3
+            )
+        flat = np.concatenate(([0, 0.05], np.full(20, 0.1), [0.05, 0]))
+        lower, upper = Density1D(np.arange(24.0), flat).getLimits(0.1, accuracy_factor=1)[:2]
+        self.assertTrue(2 <= lower <= upper <= 21)
         flat_top = Density1D(np.arange(7.0), np.array([0, 1, 2, 2, 2, 1, 0.0]))
         np.testing.assert_allclose(flat_top.getLimits(0.5, accuracy_factor=1)[:2], [2, 4])
 

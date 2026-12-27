@@ -216,7 +216,8 @@ class Density1D(GridDensity):
         """
         g = interpGrid or self.initLimitGrids(accuracy_factor)
         parr = np.atleast_1d(p)
-        targets = (1 - parr) * g.norm
+        # rounding can make norm slightly larger than the cumulative sum
+        targets = np.minimum((1 - parr) * g.norm, g.cumsum[-1])
         ixs = np.searchsorted(g.cumsum, targets)
         results = []
         for ix, target in zip(ixs, targets):
@@ -224,7 +225,7 @@ class Density1D(GridDensity):
             if ix > 0:
                 d = g.cumsum[ix] - g.cumsum[ix - 1]
                 frac = (g.cumsum[ix] - target) / d
-                trial = (1 - frac) * trial + frac * g.sortgrid[ix - 1]
+                trial -= frac * (trial - g.sortgrid[ix - 1])
 
             finespace = self.spacing / g.factor
             lim_bot = g.grid[0] >= trial
