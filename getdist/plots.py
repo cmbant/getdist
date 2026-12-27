@@ -2832,8 +2832,11 @@ class GetDistPlotter(_BaseObject):
         contour_args = self._make_contour_args(
             len(roots), filled=filled, contour_args=contour_args, colors=contour_colors, ls=contour_ls, lws=contour_lws
         )
+        line_colors = [None] * len(roots)
         if line_args is None:
             line_args = def_line_args(contour_args, contour_colors)
+        else:
+            line_colors = [args.get("color") for args in self._make_line_args(len(roots), line_args=line_args)]
         line_args = self._make_line_args(len(roots), line_args=line_args, ls=contour_ls, lws=contour_lws)
         roots1d = copy.copy(roots)
         if upper_roots is not None:
@@ -2844,6 +2847,17 @@ class GetDistPlotter(_BaseObject):
                 if show and root not in roots1d:
                     roots1d.append(root)
                     line_args.append(arg)
+
+        if plot_3d_with_param is not None:
+            # Set default colors of filled contours to match the 1D plots and legend
+            for plotno, args in enumerate(contour_args[: len(roots)]):
+                if args.get("filled") and "color" not in args:
+                    color = line_colors[plotno] or self._get_color_at_index(
+                        self.settings.solid_colors, len(roots) - plotno - 1
+                    )
+                    contour_args[plotno] = {**args, "color": color}
+            # First root is plotted as samples, so contours start from the second
+            contour_args = contour_args[1 : len(roots)]
 
         bottom = len(params) - 1
         for i, param in enumerate(params):

@@ -70,6 +70,42 @@ class PlotRegressionTest(unittest.TestCase):
             for params in [["a1", "*"], ["*", "a1"], ["*"]]:
                 self.assertEqual(len(g.get_param_array(roots, params)), 4)
 
+    def test_triangle_3d_contour_colors(self):
+        to_hex = matplotlib.colors.to_hex
+        s3 = MCSamples(samples=self.s1.samples + 4, names=self.names)
+        colors = ["#000000", "#ff0000", "#0000ff"]
+        for args in [
+            {},
+            {"filled": True},
+            {"contour_colors": colors},
+            {"contour_colors": colors, "filled": True},
+            {"contour_args": [{"color": color} for color in colors]},
+            {"line_args": [{"color": color} for color in colors]},
+        ]:
+            g = plots.get_subplot_plotter()
+            g.triangle_plot([self.s1, self.s2, s3], ["a1", "a2"], plot_3d_with_param="b1", **args)
+            # colors of highest density contour for each root, compared to those of the 1D plots
+            contours = [c for c in g.subplots[1, 0].collections if isinstance(c, matplotlib.contour.ContourSet)]
+            if args.get("filled"):
+                contours = [c for c in contours if c.filled]
+            contour_colors = [to_hex((c.get_facecolor() if c.filled else c.get_edgecolor())[-1]) for c in contours]
+            line_colors = [to_hex(line.get_color()) for line in g.subplots[0, 0].lines]
+            self.assertEqual(contour_colors, line_colors[1:], args)
+        # specified colors for each contour level
+        g = plots.get_subplot_plotter()
+        g.settings.solid_colors = [("#aaaaff", "#0000aa"), ("#ffaaaa", "#aa0000"), ("#aaffaa", "#00aa00")]
+        g.triangle_plot([self.s1, self.s2, s3], ["a1", "a2"], plot_3d_with_param="b1", filled=True)
+        contours = [c for c in g.subplots[1, 0].collections if getattr(c, "filled", False)]
+        self.assertEqual(
+            [[to_hex(color) for color in c.get_facecolor()] for c in contours],
+            [["#ffaaaa", "#aa0000"], ["#aaaaff", "#0000aa"]],
+        )
+        # no contours
+        g.triangle_plot(self.s1, ["a1", "a2"], plot_3d_with_param="b1", filled=True)
+        # more settings than roots
+        contour_args = [{"filled": True}] * 3
+        g.triangle_plot([self.s1, self.s2], ["a1", "a2"], plot_3d_with_param="b1", contour_args=contour_args)
+
     def test_legend_offset(self):
         g = plots.get_single_plotter()
         g.plot_2d([self.s1, self.s2], "a1", "a2", colors=["red", "blue"])
