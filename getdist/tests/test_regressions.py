@@ -174,6 +174,16 @@ class SamplesTest(unittest.TestCase):
             finally:
                 os.chdir(old)
             self.assertEqual(loadMCSamples(root).root, root)
+            # including settings without default values
+            loadMCSamples(root, no_cache=True)
+            self.assertTrue(loadMCSamples(root, settings={"force_twotail": True, "num_bins_ND": 7}).force_twotail)
+            samples = loadMCSamples(root)
+            self.assertEqual((samples.force_twotail, samples.num_bins_ND), (False, 12))
+            # including settings with the same name as methods
+            loadMCSamples(root, no_cache=True)
+            loadMCSamples(root, settings={"cool": 1})
+            samples = loadMCSamples(root)
+            self.assertIs(samples.cool.__self__, samples)
             loadMCSamples(root, no_cache=True)  # removes cache file
 
             thin_file = os.path.join(tmp, "thin.txt")

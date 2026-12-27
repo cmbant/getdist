@@ -584,7 +584,11 @@ class MCSampleAnalysis(_BaseObject):
                     file_root.root, os.path.normpath(os.path.join(file_root.path, file_root.root))
                 )
         else:
-            return self.samples_for_root(os.path.basename(file_root), file_root)
+            root = os.path.basename(file_root)
+            if root == file_root and root in self.mcsamples:
+                # name without path, already loaded
+                return self.mcsamples[root]
+            return self.samples_for_root(root, file_root)
 
     def remove_root(self, root):
         """
@@ -2836,7 +2840,10 @@ class GetDistPlotter(_BaseObject):
         if line_args is None:
             line_args = def_line_args(contour_args, contour_colors)
         else:
-            line_colors = [args.get("color") for args in self._make_line_args(len(roots), line_args=line_args)]
+            line_colors = [
+                self._get_line_styles(i, **args)["color"]
+                for i, args in enumerate(self._make_line_args(len(roots), line_args=line_args)[: len(roots)])
+            ]
         line_args = self._make_line_args(len(roots), line_args=line_args, ls=contour_ls, lws=contour_lws)
         roots1d = copy.copy(roots)
         if upper_roots is not None:
@@ -2852,9 +2859,9 @@ class GetDistPlotter(_BaseObject):
             # Set default colors of filled contours to match the 1D plots and legend
             for plotno, args in enumerate(contour_args[: len(roots)]):
                 if args.get("filled") and "color" not in args:
-                    color = line_colors[plotno] or self._get_color_at_index(
-                        self.settings.solid_colors, len(roots) - plotno - 1
-                    )
+                    color = line_colors[plotno]
+                    if color is None:
+                        color = self._get_color_at_index(self.settings.solid_colors, len(roots) - plotno - 1)
                     contour_args[plotno] = {**args, "color": color}
             # First root is plotted as samples, so contours start from the second
             contour_args = contour_args[1 : len(roots)]

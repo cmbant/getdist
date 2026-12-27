@@ -48,6 +48,8 @@ class PlotRegressionTest(unittest.TestCase):
             self.s1.saveAsText(os.path.join(tmp, "chain"))
             analyser = plots.get_single_plotter(chain_dir=tmp).sample_analyser
             self.assertIs(analyser.get_density("chain", "a1"), analyser.get_density("chain", "a1"))
+            # name without path refers to samples already loaded
+            self.assertIs(analyser.add_root("chain"), analyser.samples_for_root("chain"))
 
     def test_renamed_params_and_markers(self):
         other = MCSamples(samples=self.s2.samples[:, :2], names=["x1", "x2"], renames={"x1": "a1", "x2": "a2"})
@@ -86,6 +88,8 @@ class PlotRegressionTest(unittest.TestCase):
             {"contour_colors": colors, "filled": True},
             {"contour_args": [{"color": color} for color in colors]},
             {"line_args": [{"color": color} for color in colors]},
+            {"line_args": {"lw": 2}, "filled": True},
+            {"line_args": [{"color": "#008000"}, {"ls": "--"}], "filled": True},
         ]:
             g = plots.get_subplot_plotter()
             g.triangle_plot([self.s1, self.s2, s3], ["a1", "a2"], plot_3d_with_param="b1", **args)
@@ -108,8 +112,8 @@ class PlotRegressionTest(unittest.TestCase):
         # no contours
         g.triangle_plot(self.s1, ["a1", "a2"], plot_3d_with_param="b1", filled=True)
         # more settings than roots
-        contour_args = [{"filled": True}] * 3
-        g.triangle_plot([self.s1, self.s2], ["a1", "a2"], plot_3d_with_param="b1", contour_args=contour_args)
+        args = {"contour_args": [{"filled": True}] * 3, "line_args": [{}] * 40}
+        g.triangle_plot([self.s1, self.s2], ["a1", "a2"], plot_3d_with_param="b1", **args)
 
     def test_plot_4d_dist(self):
         sizes = []

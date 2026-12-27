@@ -115,6 +115,8 @@ def loadMCSamples(
                 and samples.min_weight_ratio == cache.min_weight_ratio
                 # limits are stored in the ranges, so cannot be undone just by changing settings
                 and limit_settings(new_settings) == limit_settings(old_settings)
+                # settings without default values would otherwise keep their old values
+                and old_settings.keys() <= new_settings.keys()
             ):
                 # use exactly the settings requested now, not any left over from when the cache was made
                 cache.root = samples.root  # may have been cached using a different relative path
