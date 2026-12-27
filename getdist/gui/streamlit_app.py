@@ -897,6 +897,26 @@ def export_plot(format_type):
         return None, None
 
 
+def plot_context():
+    """Description of what is being plotted, to check if an error is still relevant"""
+    state = st.session_state
+    return repr(
+        (
+            state.chain_dir,
+            state.selected_roots,
+            state.x_params,
+            state.y_params,
+            state.plot_type,
+            state.custom_plot_settings,
+        )
+    )
+
+
+def set_plot_error(message):
+    """Keep error in the session state, so it is still shown after the page is updated"""
+    st.session_state.plot_error = (message, plot_context())
+
+
 def generate_plot():
     """Generate a plot based on current selections"""
     logging.info("Starting plot generation")
@@ -913,7 +933,6 @@ def generate_plot():
         f"Generating plot with roots: {st.session_state.selected_roots} and params: {st.session_state.x_params}"
     )
 
-    # Errors are kept in the session state, so they are still shown after the page is updated
     st.session_state.plot_error = None
 
     # Properly close all existing figures to prevent overlapping plots
@@ -1028,7 +1047,7 @@ def generate_plot():
             logging.info("Successfully generated 1D plot")
         except Exception as e:
             logging.exception("Error generating 1D plot")
-            st.session_state.plot_error = f"Error generating 1D plot: {e!s}"
+            set_plot_error(f"Error generating 1D plot: {e!s}")
             return None, None
 
     elif st.session_state.plot_type == "2D Contour":
@@ -1287,7 +1306,7 @@ def generate_plot():
             logging.info("Successfully generated 2D plot")
         except Exception as e:
             logging.exception("Error generating 2D plot")
-            st.session_state.plot_error = f"Error generating 2D plot: {e!s}"
+            set_plot_error(f"Error generating 2D plot: {e!s}")
             return None, None
 
     elif st.session_state.plot_type == "Triangle" and st.session_state.x_params:
@@ -1353,7 +1372,7 @@ def generate_plot():
             logging.info("Successfully generated triangle plot")
         except Exception as e:
             logging.exception("Error generating triangle plot")
-            st.session_state.plot_error = f"Error generating triangle plot: {e!s}"
+            set_plot_error(f"Error generating triangle plot: {e!s}")
             return None, None
 
     script = "\n".join(script_lines)
@@ -1375,7 +1394,7 @@ def generate_plot():
             return image_bytes, script
         except Exception as e:
             logging.exception("Error saving plot to memory")
-            st.session_state.plot_error = f"Error saving plot: {e!s}"
+            set_plot_error(f"Error saving plot: {e!s}")
             return None, None
     else:
         logging.warning("No figure was generated")
@@ -3141,8 +3160,8 @@ def main():
                             st.session_state.current_script = script
                         st.success("Plot updated with new settings!")
 
-            if st.session_state.plot_error:
-                st.error(st.session_state.plot_error)
+            if st.session_state.plot_error and st.session_state.plot_error[1] == plot_context():
+                st.error(st.session_state.plot_error[0])
             if st.session_state.current_plot:
                 st.image(st.session_state.current_plot)
             else:

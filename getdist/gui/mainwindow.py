@@ -1618,7 +1618,11 @@ class MainWindow(QMainWindow):
 
     def closePlots(self):
         if self.plotter.fig is not None:
-            self.plotter.fig.clf()
+            try:
+                self.plotter.fig.clf()
+            except Exception as e:
+                # figure may be incomplete after an error, which should not prevent making new plots
+                logging.debug("Error clearing figure: %s", e)
         plt.close("all")
 
     def plotData(self):

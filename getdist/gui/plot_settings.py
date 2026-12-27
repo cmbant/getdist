@@ -20,8 +20,8 @@ def _parse_setting(key, text, default, evaluate):
     if is_number and (
         text in font_scalings
         and ("fontsize" in key or key == "axes_labelsize")
-        or text in ("auto", "default", "horizontal", "vertical")
-        and "rotation" in key
+        or text in ("auto", "default")
+        and key == "axis_tick_x_rotation"
     ):
         return text
     try:
