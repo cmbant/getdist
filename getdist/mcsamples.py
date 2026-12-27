@@ -234,7 +234,7 @@ class MCSamples(Chains):
         self.boundary_correction_order: int = 1
         self.mult_bias_correction_order: int = 1
         self.max_corr_2D: float = 0.95
-        self.use_effective_samples_2D = False
+        self.use_effective_samples_2D = True
         self.contours = np.array([0.68, 0.95])
         self.max_scatter_points: int = 2000
         self.credible_interval_threshold: float = 0.05
@@ -1234,9 +1234,33 @@ class MCSamples(Chains):
     def _get1DNeff(self, par, param):
         N_eff = getattr(par, "N_eff_kde", None)
         if N_eff is None:
-            par.N_eff_kde = self.getEffectiveSamplesGaussianKDE(param, scale=par.sigma_range)
-            N_eff = par.N_eff_kde
+            # N_eff depends on the bandwidth, so solve for consistent N_eff and (basic Parzen kernel) bandwidth
+            par.N_eff_kde_width = None
+            if getattr(self, "sampler", "") in ["nested", "uncorrelated"]:
+                N_eff = self.getEffectiveSamplesGaussianKDE(param)
+            else:
+                d = self._makeParamvec(param)
+                par.N_eff_kde_maxoff = maxoff = self._getMaxOffsetKDE(d)
+                N_eff = self.getEffectiveSamplesGaussianKDE(d, scale=par.sigma_range, maxoff=maxoff)
+                bin_indices, _, binmin, binmax = self._binSamples(d, par, self.fine_bins)
+                bins = np.bincount(bin_indices, weights=self.weights, minlength=self.fine_bins)
+                for _ in range(4):
+                    h = self._getParzenBandwidth1D(bins, par, N_eff)[0] * (binmax - binmin)
+                    last_N_eff = N_eff
+                    N_eff = self.getEffectiveSamplesGaussianKDE(d, h=h, scale=1, maxoff=maxoff)
+                    if abs(N_eff / last_N_eff - 1) < 0.1:
+                        break
+                par.N_eff_kde_width = h
+            par.N_eff_kde = N_eff
         return N_eff
+
+    @staticmethod
+    def _getParzenBandwidth1D(bins, par, N_eff):
+        # returns bandwidth in units of the range of the bins, whether had to use fallback, and the optimizer result
+        h = kde.gaussian_kde_bandwidth_binned(bins, Neff=N_eff)
+        bin_range = max(par.param_max, par.range_max) - min(par.param_min, par.range_min)
+        failed = h is None or h < 0.01 * N_eff ** (-1.0 / 5) * (par.range_max - par.range_min) / bin_range
+        return (1.06 * par.sigma_range * N_eff ** (-1.0 / 5) / bin_range if failed else h), failed, h
 
     def getAutoBandwidth1D(self, bins, par, param, mult_bias_correction_order=None, kernel_order=1, N_eff=None):
         """
@@ -1251,25 +1275,24 @@ class MCSamples(Chains):
                by default taken from instance settings.
         :param kernel_order: order of the kernel
                (0 is Parzen, 1 does linear boundary correction, 2 is a higher-order kernel)
-        :param N_eff: effective number of samples. If not specified estimated using weights, autocorrelations,
-                      and fiducial bandwidth
+        :param N_eff: effective number of samples. If not specified estimated using weights and correlations on the
+                      scale of the bandwidth (see :meth:`~.chains.WeightedSamples.getEffectiveSamplesGaussianKDE`)
         :return: kernel density bandwidth (in units the range of the bins)
         """
         if N_eff is None:
             N_eff = self._get1DNeff(par, param)
-        h = kde.gaussian_kde_bandwidth_binned(bins, Neff=N_eff)
-        bin_range = max(par.param_max, par.range_max) - min(par.param_min, par.range_min)
-        if h is None or h < 0.01 * N_eff ** (-1.0 / 5) * (par.range_max - par.range_min) / bin_range:
-            hnew = 1.06 * par.sigma_range * N_eff ** (-1.0 / 5) / bin_range
-            if par.name not in self.no_warning_params and (
-                not self.no_warning_chi2_params or "chi2_" not in par.name and "minuslog" not in par.name
-            ):
-                msg = f"auto bandwidth for {par.name} very small or failed (h={h},N_eff={N_eff}). Using fallback (h={hnew})"
-                if getattr(self, "raise_on_bandwidth_errors", False):
-                    raise BandwidthError(msg)
-                else:
-                    logging.warning(msg)
-            h = hnew
+        h, failed, h_opt = self._getParzenBandwidth1D(bins, par, N_eff)
+        if (
+            failed
+            and par.name not in self.no_warning_params
+            and (not self.no_warning_chi2_params or "chi2_" not in par.name and "minuslog" not in par.name)
+        ):
+            msg = (
+                f"auto bandwidth for {par.name} very small or failed (h={h_opt},N_eff={N_eff}). Using fallback (h={h})"
+            )
+            if getattr(self, "raise_on_bandwidth_errors", False):
+                raise BandwidthError(msg)
+            logging.warning(msg)
 
         par.kde_h = h
         m = self.mult_bias_correction_order if mult_bias_correction_order is None else mult_bias_correction_order
@@ -1320,18 +1343,30 @@ class MCSamples(Chains):
         :param mult_bias_correction_order: multiplicative bias correction order (0 is Parzen kernel); by default taken
                                            from instance settings
         :param min_corr: minimum correlation value at which to bother de-correlating the parameters
-        :param N_eff: effective number of samples. If not specified, uses rough estimate that accounts for
-                      weights and strongly-correlated nearby samples (see notes)
+        :param N_eff: effective number of samples. If not specified, uses estimate that accounts for
+                      weights and strongly-correlated nearby samples
+                      (see :meth:`~.chains.WeightedSamples.getEffectiveSamplesGaussianKDE_2d`)
         :param use_2D_Neff: if N_eff not specified, whether to use 2D estimate of effective number, or approximate from
-                            the 1D results (default from use_effective_samples_2D setting)
+                            the minimum of the 1D results (default from use_effective_samples_2D setting)
         :return: kernel density bandwidth matrix in parameter units
         """
         if N_eff is None:
-            if (use_2D_Neff if use_2D_Neff is not None else self.use_effective_samples_2D) and abs(corr) < 0.999:
-                # For multi-modal could overestimate width, and hence underestimate number of samples
-                N_eff = self.getEffectiveSamplesGaussianKDE_2d(paramx, paramy)
-            else:
-                N_eff = min(self._get1DNeff(parx, paramx), self._get1DNeff(pary, paramy))
+            N_eff = min(self._get1DNeff(parx, paramx), self._get1DNeff(pary, paramy))
+            if (
+                (use_2D_Neff if use_2D_Neff is not None else self.use_effective_samples_2D)
+                and abs(corr) < 0.999
+                and parx.N_eff_kde_width
+                and pary.N_eff_kde_width
+            ):
+                # Pairs of samples only contribute if close in both parameters, so N_eff can be larger than in 1D.
+                # Only depends weakly on kernel width, so good enough to use 1D widths with scaling to 2D.
+                N_eff = self.getEffectiveSamplesGaussianKDE_2d(
+                    paramx,
+                    paramy,
+                    h=N_eff ** (1.0 / 5 - 1.0 / 6),
+                    maxoff=max(parx.N_eff_kde_maxoff, pary.N_eff_kde_maxoff),
+                    scales=(parx.N_eff_kde_width, pary.N_eff_kde_width),
+                )
 
         logging.debug("%s %s AutoBandwidth2D: N_eff=%s, corr=%s", parx.name, pary.name, N_eff, corr)
         has_limits = parx.has_limits or pary.has_limits

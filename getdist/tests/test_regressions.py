@@ -109,6 +109,9 @@ class SamplesTest(unittest.TestCase):
         where = self.x[:, 0] > 1
         np.testing.assert_allclose(samples.var([0, 1], where), [samples.var(0, where), samples.var(1, where)])
         self.assertTrue(MCSamples(samples=self.x, settings={"use_effective_samples_2D": True}).use_effective_samples_2D)
+        self.assertFalse(
+            MCSamples(samples=self.x, settings={"use_effective_samples_2D": False}).use_effective_samples_2D
+        )
         numeric = MCSamples(samples=self.x, settings={"use_effective_samples_2D": 1})
         self.assertTrue(numeric.use_effective_samples_2D)
         # a trend is one long correlation, not independent samples
@@ -324,3 +327,99 @@ class InterfaceTest(unittest.TestCase):
         cov = CovMat(matrix=np.diag([4.0, 9]), paramNames=["a", "b"])
         merged = cov.mergeCovmatWhereNew(CovMat(matrix=np.diag([4.0, 16]), paramNames=["a", "c"]))
         np.testing.assert_allclose(merged.correlation(), np.eye(3))
+
+
+class EffectiveSamplesKDETest(unittest.TestCase):
+    @staticmethod
+    def _ar1(n, tau, dim=2):
+        noise = np.random.default_rng(10).standard_normal((n, dim))
+        rho = np.exp(-1 / tau)
+        x = noise.copy()
+        for i in range(1, n):
+            x[i] = rho * x[i - 1] + np.sqrt(1 - rho**2) * noise[i]
+        return x, rho
+
+    def test_correlated(self):
+        # for Gaussian samples with auto-correlation rho_k the expected pair weight is
+        # u^{1+d/2} with u = h^2/(h^2 + 1 - rho_k)
+        n = 40000
+        x, rho = self._ar1(n, 20)
+        samples = WeightedSamples(samples=x)
+        rho_k = rho ** np.arange(1, 1000)
+        for h in (0.1, 0.2, 0.4):
+            for d in (1, 2):
+                terms = (h**2 / (h**2 + 1 - rho_k)) ** (1 + d / 2) - (h**2 / (h**2 + 1)) ** (1 + d / 2)
+                expected = n / (1 + 2 * np.sum(terms))
+                if d == 1:
+                    N_eff = samples.getEffectiveSamplesGaussianKDE(0, h=h)
+                else:
+                    N_eff = samples.getEffectiveSamplesGaussianKDE_2d(0, 1, h=h)
+                self.assertAlmostEqual(N_eff / expected, 1, delta=0.15, msg=f"h={h}, d={d}")
+        # not much affected by correlations on scales larger than the kernel, unlike error on the mean
+        self.assertGreater(samples.getEffectiveSamplesGaussianKDE(0, h=0.1), 10 * samples.getEffectiveSamples(0))
+
+    def test_duplicates(self):
+        n = 5000
+        x = np.random.default_rng(5).standard_normal((n, 2))
+        weighted = WeightedSamples(samples=x, weights=np.ones(n) * 4)
+        repeated = WeightedSamples(samples=np.repeat(x, 4, axis=0))
+        for samples in (weighted, repeated):
+            self.assertAlmostEqual(samples.getEffectiveSamplesGaussianKDE(0) / n, 1, delta=0.05)
+            self.assertAlmostEqual(samples.getEffectiveSamplesGaussianKDE_2d(0, 1) / n, 1, delta=0.05)
+        # if parameters change separately, only repeated in 2D if neither changes
+        separate = np.repeat(x, 4, axis=0)
+        separate[2:, 1] = separate[:-2, 1].copy()
+        samples = WeightedSamples(samples=separate)
+        self.assertAlmostEqual(samples.getEffectiveSamplesGaussianKDE(1) / n, 1, delta=0.05)
+        self.assertGreater(samples.getEffectiveSamplesGaussianKDE_2d(0, 1), 1.3 * n)
+
+    def test_edge_cases(self):
+        for n in (2, 5, 30):
+            x = np.random.default_rng(n).standard_normal((n, 2))
+            samples = WeightedSamples(samples=x)
+            for N_eff in (samples.getEffectiveSamplesGaussianKDE(0), samples.getEffectiveSamplesGaussianKDE_2d(0, 1)):
+                self.assertTrue(0 < N_eff <= n * (1 + 1e-8))
+        for const in (1, 0.1):
+            samples = WeightedSamples(samples=np.full((5000, 1), const))
+            self.assertAlmostEqual(samples.getEffectiveSamplesGaussianKDE(0), 5000)
+        # an outlier should not affect the correlations of the other samples
+        x = self._ar1(20000, 30)[0]
+        N_eff = WeightedSamples(samples=x).getEffectiveSamplesGaussianKDE(0, scale=1)
+        self.assertLess(N_eff, 7000)
+        for outlier in (1e3, 1e5, 1e10):
+            x[100, 0] = outlier
+            samples = WeightedSamples(samples=x)
+            self.assertAlmostEqual(samples.getEffectiveSamplesGaussianKDE(0, scale=1) / N_eff, 1, delta=0.05)
+        # correlated weights with independent samples
+        weights = np.exp(self._ar1(20000, 300)[0][:, 0])
+        samples = WeightedSamples(samples=np.random.default_rng(3).standard_normal((20000, 2)), weights=weights)
+        N_uncorr = np.sum(weights) ** 2 / np.sum(weights**2)
+        self.assertAlmostEqual(samples.getEffectiveSamplesGaussianKDE(0) / N_uncorr, 1, delta=0.1)
+        self.assertAlmostEqual(samples.getEffectiveSamplesGaussianKDE_2d(0, 1) / N_uncorr, 1, delta=0.1)
+
+    def test_separated_modes(self):
+        # correlations within each mode should determine the bandwidth, whatever the distance between them
+        n = 20000
+        x = self._ar1(n, 30)[0]
+        mode = np.sign(self._ar1(n, 200)[0][:, 1:])
+        for separation in (5, 20):
+            samples = MCSamples(samples=x + separation * mode, names=["x", "y"], ignore_rows=0)
+            parx, pary = (samples._initParamRanges(i) for i in range(2))
+            N_eff = samples._get1DNeff(parx, 0), samples._get1DNeff(pary, 1)
+            self.assertGreater(min(N_eff), 2500)
+            density = samples.get2DDensity("x", "y", normalized=True)
+            self.assertGreater(density.P.max(), 0.8 * 0.5 / (2 * np.pi))
+
+    def test_auto_bandwidth(self):
+        n = 20000
+        x, _ = self._ar1(n, 50, 1)
+        samples = MCSamples(samples=x, names=["x"], ignore_rows=0)
+        par = samples._initParamRanges(0)
+        N_eff = samples._get1DNeff(par, 0)
+        self.assertLess(N_eff, n / 4)
+        self.assertGreater(N_eff, 5 * samples.getEffectiveSamples(0))
+        # bandwidth used should be consistent with N_eff
+        bins, _, binmin, binmax = samples._binSamples(samples.samples[:, 0], par, 1024)
+        samples.getAutoBandwidth1D(np.bincount(bins, minlength=1024), par, 0, 0)
+        consistent = samples.getEffectiveSamplesGaussianKDE(0, h=par.kde_h * (binmax - binmin), scale=1)
+        self.assertAlmostEqual(N_eff / consistent, 1, delta=0.1)
