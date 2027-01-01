@@ -405,7 +405,9 @@ def convolveFFTn(in1, in2, mode="same", largest_size=0, cache=None, yfft=None, x
     s1 = np.array(in1.shape)
     s2 = np.array(in2.shape)
     size = s1 + s2 - 1
-    fsize = nearestFFTnumber(np.maximum(largest_size, size))
+    # output is only wanted from start, so can allow wrapping of the padded arrays into the part that is not used
+    start = {"full": 0 * s2, "same": (s2 - 1) // 2, "valid": s2 - 1}[mode]
+    fsize = nearestFFTnumber(np.maximum(largest_size, np.maximum(np.maximum(s1, s2), size - start)))
     axes = list(range(-len(fsize), 0))
     if cache is not None:
         if xfft is None and 1 in cache_args:
@@ -424,23 +426,8 @@ def convolveFFTn(in1, in2, mode="same", largest_size=0, cache=None, yfft=None, x
         if cache is not None and 2 in cache_args:
             cache[key2] = yfft
 
-    fslice = tuple([slice(0, int(sz)) for sz in size])
-    ret = np.fft.irfftn(xfft * yfft, fsize, axes)[fslice]
-
-    if mode == "full":
-        return ret
-    elif mode == "same":
-        return _centered(ret, s1)
-    elif mode == "valid":
-        return _centered(ret, s1 - s2 + 1)
-
-
-def _centered(arr, newsize):
-    # Return the center newsize portion of the array.
-    startind = (np.array(arr.shape) - newsize) // 2
-    endind = startind + newsize
-    myslice = [slice(startind[k], endind[k]) for k in range(len(endind))]
-    return arr[tuple(myslice)]
+    out_size = {"full": size, "same": s1, "valid": s1 - s2 + 1}[mode]
+    return np.fft.irfftn(xfft * yfft, fsize, axes)[tuple(slice(i, i + n) for i, n in zip(start, out_size))]
 
 
 def autoCorrelation(x, n=None, normalized=True, start_index=0):

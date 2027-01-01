@@ -324,7 +324,7 @@ def compare_method(probs, nx=2, fname="", **kwargs):
             if kwargs.get("nsamp") > 15000:
                 ax.set_ylim(6e-6, 8e-3)
             elif kwargs.get("nsamp") > 5000:
-                ax.set_ylim(2e-4, 5e-2)
+                ax.set_ylim(8e-5, 5e-2)
         else:
             if kwargs.get("nsamp") > 15000:
                 ax.set_ylim(6e-6, 8e-4)
@@ -340,7 +340,7 @@ def join_subplots(ax_array):
         if ax is not None:
             ax.get_xaxis().set_visible(False)
             ax.get_yaxis().set_visible(False)
-    plt.subplots_adjust(wspace=0, hspace=0)
+    ax_array[0, 0].get_subplotspec().get_gridspec().update(wspace=0, hspace=0)
 
 
 def run_test_program(plots=("dists_2D", "dists_1D"), sims=100, nsamp=default_nsamp, mbc=1, bco=1):
@@ -370,11 +370,12 @@ def run_test_program(plots=("dists_2D", "dists_1D"), sims=100, nsamp=default_nsa
                 {"mult_bias_correction_order": 1, "boundary_correction_order": 1},
                 {"mult_bias_correction_order": 2, "boundary_correction_order": 1},
                 {"mult_bias_correction_order": 0, "boundary_correction_order": 0},
-                {"mult_bias_correction_order": 0, "boundary_correction_order": 1},
+                {"mult_bias_correction_order": 0, "boundary_correction_order": 1, "boundary_gaussian_shrinkage": False},
                 {"mult_bias_correction_order": 0, "boundary_correction_order": 2},
+                {"mult_bias_correction_order": 1, "boundary_correction_order": 1, "boundary_gaussian_shrinkage": False},
             ],
-            colors=colors,
-            linestyles=["-", "-", ":", "-.", "--"],
+            colors=[*colors[:5], "0.6"],
+            linestyles=["-", "-", ":", "-.", "--", "-"],
             fname=f"compare_method_1d_N{nsamp}.pdf",
             sims=sims,
             nsamp=nsamp,
@@ -388,10 +389,11 @@ def run_test_program(plots=("dists_2D", "dists_1D"), sims=100, nsamp=default_nsa
                 {"mult_bias_correction_order": 1, "boundary_correction_order": 1},
                 {"mult_bias_correction_order": 2, "boundary_correction_order": 1},
                 {"mult_bias_correction_order": 0, "boundary_correction_order": 0},
-                {"mult_bias_correction_order": 0, "boundary_correction_order": 1},
+                {"mult_bias_correction_order": 0, "boundary_correction_order": 1, "boundary_gaussian_shrinkage": False},
+                {"mult_bias_correction_order": 1, "boundary_correction_order": 1, "boundary_gaussian_shrinkage": False},
             ],
-            colors=colors,
-            linestyles=["-", "-", ":", "-.", "--"],
+            colors=[*colors[:4], "0.6"],
+            linestyles=["-", "-", ":", "-.", "-"],
             fname=f"compare_method_2d_N{nsamp}.pdf",
             sims=sims,
             nsamp=nsamp,

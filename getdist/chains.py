@@ -47,6 +47,13 @@ def last_modified(files):
     return max(os.path.getmtime(fname) for fname in files if os.path.exists(fname))
 
 
+def _kde_pair_weight(diff2, dim):
+    # Contribution of a pair of samples to -h^{d+1} d(var f)/dh of a Gaussian KDE, relative to coincident samples,
+    # where diff2 = r^2/h^2 is the squared separation in units of the kernel width. This integrates to zero, so
+    # correlations on scales much larger than h do not contribute.
+    return (1 - diff2 / (2 * dim)) * np.exp(-diff2 / 4)
+
+
 def _correlation_length(corr, min_corr=0.05):
     # sum autocorrelation up to first point below threshold (or all of it if never below)
     below = np.flatnonzero(~(corr > min_corr * corr[0]))
@@ -496,126 +503,132 @@ class WeightedSamples:
         # Maximum offset for estimating KDE effective samples, a bit more than the correlation length.
         # If correlation does not decay the samples may just be independent but ordered (e.g. sets of samples joined
         # together), so then only use nearby points rather than risk massively over-smoothing.
-        corr = self.getAutocorrelation(paramVec, self.numrows // 10, weight_units=False)
+        d = self._makeParamvec(paramVec)
+        limits = np.percentile(d, [1, 99])
+        if limits[1] > limits[0]:
+            # avoid being dominated by any outliers
+            d = np.clip(d, *limits)
+        corr = self.getAutocorrelation(d, self.numrows // 10, weight_units=False)
         if np.all(corr > min_corr * corr[0]):
             length = corr[0]
         else:
-            length = self.getCorrelationLength(paramVec, min_corr=min_corr, corr=corr)
+            length = self.getCorrelationLength(d, min_corr=min_corr, corr=corr)
         return int(length * 1.5) + 4
 
-    def getEffectiveSamplesGaussianKDE(self, paramVec, h=0.2, scale=None, maxoff=None, min_corr=0.05):
-        """
-        Roughly estimate an effective sample number for use in the leading term for the MISE
+    def _kdePairStride(self):
+        # Contributions do not need to be very accurate, so for speed can use subset of the pairs from long chains.
+        # Use odd step so not aligned with samplers that alternate between updating different parameters.
+        return 2 * (self.numrows // 200000) + 1
+
+    def _effectiveSamplesKDE(self, pair_diff2, dim, uncorr_mean, maxoff, min_corr):
+        # Effective number of samples from the h-derivative of the variance of a dim-dimensional Gaussian-kernel KDE.
+        # pair_diff2(k, stride) returns the squared separations of samples i and i+k in units of the kernel width squared,
+        # both a set of sample indices, starting at 0 with step stride; uncorr_mean is the mean pair weight expected
+        # for uncorrelated samples.
+        weights = self.weights
+        norm = self.get_norm()
+        diag = np.dot(weights, weights)
+        N_uncorr = norm**2 / diag
+        maxoff = min(maxoff, self.numrows // 10)  # can get problems otherwise if weights are all very large
+        stride = self._kdePairStride()
+        # The sum converges long before the correlation length, after that only adds noise (~ 1/sqrt(N) for each term)
+        threshold = max(min_corr, N_uncorr**-0.5) * diag
+
+        total = 0.0
+        last_k, last = 0, 0.0
+        k = 1
+        while k <= maxoff:
+            pair_weights = weights[k::stride] * weights[:-k:stride]
+            term = np.dot(_kde_pair_weight(pair_diff2(k, stride), dim) - uncorr_mean, pair_weights)
+            term *= (self.numrows - k) / pair_weights.size
+            # sum over all offsets since the last one calculated, using linear interpolation
+            step = k - last_k
+            total += term if step == 1 else (step * (last + term) + term - last) / 2
+            if term < threshold:
+                break
+            last_k, last = k, term
+            if k == maxoff:
+                break
+            # does not need to be accurate, so for speed only sample larger offsets
+            k = min(maxoff, k + 1 if k < 6 else int(k * 1.3))
+        return norm**2 / (diag + 2 * max(0.0, total))
+
+    def getEffectiveSamplesGaussianKDE(self, paramVec, h=0.2, scale=None, maxoff=None, min_corr=0.01):
+        r"""
+        Estimate an effective sample number for use in the leading term for the MISE
         (mean integrated squared error) of a Gaussian-kernel KDE (Kernel Density Estimate). This is used for
-        optimizing the kernel bandwidth, and though approximate should be better than entirely ignoring sample
-        correlations, or only counting distinct samples.
+        optimizing the kernel bandwidth.
 
-        Uses fiducial assumed kernel scale h; result does depend on this (typically by factors O(2))
+        The optimal bandwidth only depends on how the variance changes with the kernel width h: covariance due to
+        correlations on scales much larger than h is nearly independent of h, so has no effect on the best choice of
+        bandwidth (even though it increases the error). The effective number is therefore defined from the derivative
+        of the variance, so that for :math:`d` dimensions
 
-        For bias-corrected KDE only need very rough estimate to use in rule of thumb for bandwidth.
+        .. math::
 
-        In the limit h-> 0 (but still >0) answer should be correct (then just includes MCMC rejection duplicates).
-        In reality correct result for practical h should depend on shape of the correlation function.
+            \frac{{\rm d}}{{\rm d} h} \int {\rm var} \hat{f} = -\frac{d R(K)}{N_{\rm eff} h^{d+1}}
+
+        as for :math:`N_{\rm eff}` independent samples. For a Gaussian kernel, samples i and j separated by r then
+        contribute with weight :math:`w_i w_j (1-r^2/2dh^2)e^{-r^2/4h^2}`, less the value for uncorrelated samples.
+
+        The result depends on h, so for a consistent bandwidth it should be evaluated using a value for h that is close
+        to the bandwidth it is used to calculate. In the limit h -> 0 (but still >0) it just includes duplicates
+        due to MCMC rejection.
 
         If self.sampler is 'nested' or 'uncorrelated' return result for uncorrelated samples.
 
         :param paramVec: parameter array, or int index of parameter to use
-        :param h: fiducial assumed kernel scale.
-        :param scale: a scale parameter to determine fiducial kernel width, by default the parameter standard deviation
+        :param h: kernel width, in units of scale
+        :param scale: a scale parameter to determine kernel width, by default the parameter standard deviation
         :param maxoff: maximum value of auto-correlation length to use
-        :param min_corr: ignore correlations smaller than this auto-correlation
-        :return: A very rough effective sample number for leading term for the MISE of a Gaussian KDE.
+        :param min_corr: stop at the separation where the contribution relative to zero separation is smaller than this
+                         (or smaller than sampling noise)
+        :return: An effective sample number for the leading term for the MISE of a Gaussian KDE.
         """
         if getattr(self, "sampler", "") in ["nested", "uncorrelated"]:
             return self.get_norm() ** 2 / np.dot(self.weights, self.weights)
         d = self._makeParamvec(paramVec)
-        # Result does depend on kernel width, but hopefully not strongly around typical values ~ sigma/4
         kernel_std = (scale or self.std(d)) * h
-        # Dependence is from very correlated points due to MCMC rejections;
-        # Shouldn't need more than about correlation length
+        dmin = np.min(d)
+        delta = np.max(d) - dmin
+        diag = np.dot(self.weights, self.weights)
+        if not kernel_std > 0 or not delta > 0:
+            return self.get_norm() ** 2 / diag
         if maxoff is None:
             maxoff = self._getMaxOffsetKDE(d)
-        maxoff = min(maxoff, self.numrows // 10)  # can get problems otherwise if weights are all very large
-        uncorr_len = self.numrows // 2
-        uncorr_term = 0
-        nav = 0
-        # first get expected value of each term for uncorrelated samples
-        for k in range(uncorr_len, min(uncorr_len + 5, self.numrows)):
-            nav += self.numrows - k
-            diff2 = (d[:-k] - d[k:]) ** 2 / kernel_std**2
-            uncorr_term += np.dot(np.exp(-diff2 / 4) * self.weights[:-k], self.weights[k:])
-        uncorr_term /= nav
 
-        corr = np.zeros(maxoff + 1)
-        corr[0] = np.dot(self.weights, self.weights)
-        n = float(self.numrows)
+        # Average over all pairs from histogram, since nearly all pairs of samples are uncorrelated.
+        # If range is very large (e.g. outliers) use periodic bins: as the pair weight integrates to zero, on average
+        # there is no contribution from samples that are actually widely separated.
+        bins_per_std = 5
+        winw = 8 * bins_per_std
+        nbins = int(min(delta / kernel_std * bins_per_std + winw, 2**14)) + 2
+        indices = np.mod((d - dmin) / kernel_std * bins_per_std + 0.5, nbins).astype(int) % nbins
+        bins = np.bincount(indices, weights=self.weights, minlength=nbins)
+        window = _kde_pair_weight((np.arange(-winw, winw + 1) / bins_per_std) ** 2, 1)
+        pair_sum = np.dot(bins, np.convolve(np.pad(bins, winw, mode="wrap"), window, "valid"))
+        norm2 = self.get_norm() ** 2
+        uncorr_mean = (pair_sum - diag) / (norm2 - diag) if norm2 > diag else 0
 
-        # Unoptimized calculation, slow for long correlation lengths
-        # for k in range(1, maxoff + 1):
-        #     diff2 = (d[:-k] - d[k:]) ** 2 / kernel_std ** 2
-        #     corr[k] = np.dot(np.exp(-diff2 / 4) * self.weights[:-k], self.weights[k:]) - (n - k) * uncorr_term
-        #     if corr[k] < min_corr * corr[0]:
-        #         corr[k] = 0
-        #         break
-        # N1 = corr[0] + 2 * np.sum(corr[1:])
+        def pair_diff2(k, stride):
+            return ((d[k::stride] - d[:-k:stride]) / kernel_std) ** 2
 
-        def corr_k(_k):
-            return (
-                np.dot(np.exp(-((d[:-_k] - d[_k:]) ** 2) / (4 * kernel_std**2)) * self.weights[:-_k], self.weights[_k:])
-                - (n - _k) * uncorr_term
-            )
+        return self._effectiveSamplesKDE(pair_diff2, 1, uncorr_mean, maxoff, min_corr)
 
-        threshold = min_corr * corr[0]
-        if maxoff > 0:
-            corr[1] = corr_k(1)
-        if maxoff < 1 or corr[1] < threshold:
-            N = corr[0]
-        elif maxoff == 1:
-            N = corr[0] + 2 * corr[1]
-        else:
-            corr[2] = corr_k(2)
-            if corr[2] > threshold:
-                max_k = maxoff
-                # for large correlation lengths, for speed need to sample rather than doing every k
-                # find largest step for which correlation above threshold
-                while max_k > 10:
-                    test_val = corr_k(max_k // 3)
-                    if test_val >= threshold:
-                        break
-                    max_k //= 3
-
-                # does not need to be accurate
-                if max_k < 20:
-                    step_size = 1
-                else:
-                    step_size = max_k // 10
-
-                cum_sum = corr[1] + corr[2]
-                for k in range(3, maxoff + 1, step_size):
-                    test_val = corr_k(k)
-                    if test_val < threshold:
-                        break
-                    if k > 3:
-                        cum_sum += test_val * step_size
-                    else:
-                        cum_sum += (test_val * step_size) / 2
-                N = corr[0] + 2 * cum_sum
-            else:
-                N = corr[0] + 2 * corr[1]
-
-        return self.get_norm() ** 2 / N
-
-    def getEffectiveSamplesGaussianKDE_2d(self, i, j, h=0.3, maxoff=None, min_corr=0.05):
+    def getEffectiveSamplesGaussianKDE_2d(self, i, j, h=0.3, maxoff=None, min_corr=0.01, scales=None):
         """
-        Roughly estimate an effective sample number for use in the leading term for the 2D MISE.
+        Estimate an effective sample number for use in the leading term for the 2D MISE.
+        See :meth:`getEffectiveSamplesGaussianKDE`; here the kernel is assumed to have the same correlation as the samples.
         If self.sampler is 'nested' or 'uncorrelated' return result for uncorrelated samples.
 
         :param i: parameter array, or int index of first parameter to use
         :param j: parameter array, or int index of second parameter to use
-        :param h: fiducial assumed kernel scale.
+        :param h: kernel width, in units of scales
         :param maxoff: maximum value of auto-correlation length to use
-        :param min_corr: ignore correlations smaller than this auto-correlation
-        :return: A very rough effective sample number for leading term for the MISE of a Gaussian KDE.
+        :param min_corr: stop at the separation where the contribution relative to zero separation is smaller than this
+                         (or smaller than sampling noise)
+        :param scales: scale parameters for i and j to determine kernel width, by default the standard deviations
+        :return: An effective sample number for the leading term for the MISE of a Gaussian KDE.
         """
         if getattr(self, "sampler", "") in ["nested", "uncorrelated"]:
             return self.get_norm() ** 2 / np.dot(self.weights, self.weights)
@@ -624,38 +637,29 @@ class WeightedSamples:
         cov = self.cov([d1, d2])
         if abs(cov[0, 1]) > np.sqrt(cov[0, 0] * cov[1, 1]) * 0.999:
             # totally correlated, fall back to 1D
-            return self.getEffectiveSamplesGaussianKDE(i, h=h, min_corr=min_corr)
-        # result does depend on kernel width, use fiducial h
-        kernel_inv = np.linalg.inv(cov) / h**2
-
-        # Dependence is from very correlated points due to MCMC rejections;
-        # Shouldn't need more than about correlation length
+            return self.getEffectiveSamplesGaussianKDE(i, h=h, min_corr=min_corr, scale=scales[0] if scales else None)
         if maxoff is None:
             maxoff = max(self._getMaxOffsetKDE(d1), self._getMaxOffsetKDE(d2))
-        maxoff = min(maxoff, self.numrows // 10)  # can get problems otherwise if weights are all very large
-        uncorr_len = self.numrows // 2
-        uncorr_term = 0
-        nav = 0
-        # first get expected value of each term for uncorrelated samples
-        for k in range(uncorr_len, min(uncorr_len + 5, self.numrows)):
-            nav += self.numrows - k
-            delta = np.vstack((d1[:-k] - d1[k:], d2[:-k] - d2[k:]))
-            diff2 = np.sum(delta * kernel_inv.dot(delta), 0)
-            uncorr_term += np.dot(np.exp(-diff2 / 4) * self.weights[:-k], self.weights[k:])
-        uncorr_term /= nav
+        # transform to uncorrelated parameters in units of the kernel width
+        if scales is not None:
+            rescale = np.asarray(scales) / np.sqrt(np.diag(cov))
+            cov *= np.outer(rescale, rescale)
+        L = np.linalg.cholesky(cov) * h
+        d1 = d1 / L[0, 0]
+        d2 = (d2 - L[1, 0] * d1) / L[1, 1]
 
-        corr = np.zeros(maxoff + 1)
-        corr[0] = np.dot(self.weights, self.weights)
-        n = float(self.numrows)
-        for k in range(1, maxoff + 1):
-            delta = np.vstack((d1[:-k] - d1[k:], d2[:-k] - d2[k:]))
-            diff2 = np.sum(delta * kernel_inv.dot(delta), 0)
-            corr[k] = np.dot(np.exp(-diff2 / 4) * self.weights[:-k], self.weights[k:]) - (n - k) * uncorr_term
-            if corr[k] < min_corr * corr[0]:
-                corr[k] = 0
-                break
-        N = corr[0] + 2 * np.sum(corr[1:])
-        return self.get_norm() ** 2 / N
+        def pair_diff2(k, stride=1):
+            return (d1[k::stride] - d1[:-k:stride]) ** 2 + (d2[k::stride] - d2[:-k:stride]) ** 2
+
+        # get expected value for uncorrelated samples from a set of widely-separated offsets
+        uncorr = pairs = 0
+        stride = self._kdePairStride()
+        for k in np.unique(np.linspace(self.numrows // 4, self.numrows // 2, 10, dtype=int)):
+            if k > 0:
+                pair_weights = self.weights[k::stride] * self.weights[:-k:stride]
+                uncorr += np.dot(_kde_pair_weight(pair_diff2(k, stride), 2), pair_weights)
+                pairs += np.sum(pair_weights)
+        return self._effectiveSamplesKDE(pair_diff2, 2, uncorr / pairs if pairs else 0, maxoff, min_corr)
 
     def weighted_sum(self, paramVec, where=None):
         """
