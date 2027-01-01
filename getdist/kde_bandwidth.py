@@ -1,6 +1,7 @@
 import logging
 import warnings
 from functools import lru_cache
+from itertools import pairwise
 from math import comb
 
 import numpy as np
@@ -241,11 +242,12 @@ def boundary_difference_variance_factors(order, dim=1, ratio=1.5):
     kernel, (a0, a1, a2) = get_kernel(h)
     linear = (kernel * a2[:, None] - kernel * offsets * a1[:, None]) / (a0 * a2 - a1**2)[:, None]
     kernel /= a0[:, None]
-    terms = [(linear, 1)]
+    terms = [linear]  # indexed by the variance minus one
     for _ in range(order):
-        terms += [(kernel, 1)] + [(-(kernel * mask).dot(term), var + 1) for term, var in terms]
+        new = [term - (kernel * mask).dot(last) for last, term in pairwise(terms)]
+        terms = [terms[0] + kernel, *new, -(kernel * mask).dot(terms[-1])]
     wide_kernel, moments = get_kernel(h * ratio)
-    terms.append((-wide_kernel / moments[0][:, None], ratio**2))
+    terms = [(term, i + 1) for i, term in enumerate(terms)] + [(-wide_kernel / moments[0][:, None], ratio**2)]
     variance = sum(
         (term1 * term2).dot(mask) * (2 * np.pi * (var1 + var2)) ** (-(dim - 1) / 2)
         for term1, var1 in terms
@@ -263,7 +265,9 @@ def fit_truncated_gaussian(bins, mask, max_iterations=50, max_log_range=8):
     :param mask: array of relative size of each bin that is allowed by the prior
     :param max_iterations: maximum number of Newton iterations
     :param max_log_range: lower limit on the log of the returned density
-    :return: array of the density of the fit at each bin (relative to the maximum in the allowed region)
+    :return: array of the density of the fit at each bin (relative to the maximum in the allowed region), and the score
+             test statistic (per degree of freedom) for additional cubic terms. Multiplied by the effective number of
+             samples, the statistic has expected value of about one if the samples are consistent with the fit.
     """
     shape = bins.shape
     bins, mask = np.atleast_2d(bins), np.atleast_2d(mask)
@@ -276,14 +280,16 @@ def fit_truncated_gaussian(bins, mask, max_iterations=50, max_log_range=8):
         var = marge.dot((x - mean) ** 2)
         if size > 1 and not var > 0:
             raise KDEError("No variance in samples for truncated Gaussian fit")
-        powers.append(((x - mean) / np.sqrt(var or 1)) ** np.arange(5)[:, None])
+        powers.append(((x - mean) / np.sqrt(var or 1)) ** np.arange(7)[:, None])
     ypow, xpow = powers
-    terms = [(1, 0), (2, 0)]
+    # powers of x and y, first for the num_fit terms that are fitted, then cubic terms used to test the fit
     if shape != bins.shape:
+        terms = [(1, 0), (2, 0), (3, 0)]
         coeffs = np.array([0, -0.5])
     else:
-        terms += [(0, 1), (0, 2), (1, 1)]
+        terms = [(1, 0), (2, 0), (0, 1), (0, 2), (1, 1), (3, 0), (2, 1), (1, 2), (0, 3)]
         coeffs = np.array([0, -0.5, 0, -0.5, 0])
+    num_fit = len(coeffs)
     nx, ny = np.array(terms).T
     nx2, ny2 = nx[:, None] + nx, ny[:, None] + ny
 
@@ -292,28 +298,31 @@ def fit_truncated_gaussian(bins, mask, max_iterations=50, max_log_range=8):
 
     def get_log_density(c):
         quad = np.zeros((3, 3))
-        quad[ny, nx] = c
+        quad[ny[:num_fit], nx[:num_fit]] = c
         log_density = ypow[:3].T.dot(quad).dot(xpow[:3])
         offset = np.max(log_density[mask > 0])
         density = np.exp(np.minimum(log_density - offset, 0)) * mask
         norm = np.sum(density)
-        return log_density - offset, density / norm, c.dot(target) - offset - np.log(norm)
+        return log_density - offset, density / norm, c.dot(target[:num_fit]) - offset - np.log(norm)
 
     target = get_moments(bins)[ny, nx]
     log_density, density, loglike = get_log_density(coeffs)
     for _ in range(max_iterations):
         moments = get_moments(density)
         mean = moments[ny, nx]
-        grad = target - mean
+        cov = moments[ny2, nx2] - np.outer(mean, mean)
+        all_grad = target - mean
+        grad = all_grad[:num_fit]
         try:
-            delta = np.linalg.solve(moments[ny2, nx2] - np.outer(mean, mean), grad)
+            delta = np.linalg.solve(cov[:num_fit, :num_fit], grad)
+            misfit = all_grad.dot(np.linalg.solve(cov, all_grad)) / (len(terms) - num_fit)
         except np.linalg.LinAlgError as e:
             raise KDEError("Truncated Gaussian fit failed") from e
         improvement = grad.dot(delta)
         if not np.isfinite(improvement):
             break
         if improvement < 1e-8:
-            return np.exp(np.clip(log_density, -max_log_range, 0)).reshape(shape)
+            return np.exp(np.clip(log_density, -max_log_range, 0)).reshape(shape), misfit
         step = 1.0
         while step > 1e-4:
             new = get_log_density(coeffs + step * delta)
@@ -327,26 +336,34 @@ def fit_truncated_gaussian(bins, mask, max_iterations=50, max_log_range=8):
     raise KDEError("Truncated Gaussian fit did not converge")
 
 
-def shrink_to_model(density, model, widths, variance, threshold=2):
+def shrink_to_model(density, model, widths, variance, misfit=0, threshold=3, misfit_threshold=4, tail_density=0.05):
     """
     Combine a density estimate with a less noisy, but more model dependent, estimate. The model is used if the
-    difference is consistent with the expected sampling noise, with very little effect if the difference is much larger.
+    difference is consistent with the expected sampling noise, and the samples are consistent with the assumptions of
+    the model. There is very little effect if either is clearly not the case.
+
+    The model is also not used far into the tails, where multiplying by a steep fit amplifies the noise from samples
+    that are further out (which would otherwise make e.g. 95% contours less accurate).
 
     :param density: array of density values
     :param model: array of values of the model-dependent density estimate
     :param widths: relative sizes of the bins
     :param variance: expected sum of the squared difference (times the widths) due to sampling noise only, for
                      densities that are normalized to sum to one
+    :param misfit: statistic for testing the model, with expected value of about one if it is correct
     :param threshold: ratio of the squared difference to variance at which to give the two estimates equal weight
+    :param misfit_threshold: value of misfit at which to give the two estimates equal weight
+    :param tail_density: density relative to the peak at which to halve the weight of the model
     :return: array of the combined density, normalized to sum to one (accounting for the widths)
     """
     density = density / np.sum(density * widths)
     model = model / np.sum(model * widths)
-    diff = density - model
-    ratio = (np.sum(diff**2 * widths) / (variance * threshold)) ** 2
+    diff = model - density
+    ratio = (np.sum(diff**2 * widths) / (variance * threshold)) ** 2 + (misfit / misfit_threshold) ** 2
     if not np.isfinite(ratio):
         raise KDEError("Cannot compare density with model")
-    return model + diff * (ratio / (1 + ratio))
+    density += diff * model / (model + tail_density * np.max(model)) / (1 + ratio)
+    return density / np.sum(density * widths)
 
 
 def bin_samples(samples, range_min=None, range_max=None, nbins=2046, edge_fac=0.1):

@@ -1,4 +1,5 @@
 import os
+import pickle
 import tempfile
 import unittest
 
@@ -15,6 +16,7 @@ from getdist.kde_bandwidth import (
     boundary_difference_variance_factors,
     fit_truncated_gaussian,
     multiplicative_bias_variance_factor,
+    shrink_to_model,
 )
 from getdist.mcsamples import MCSamples
 from getdist.paramnames import ParamInfo
@@ -540,13 +542,34 @@ class BoundaryShrinkageTest(unittest.TestCase):
         mask[:, 0] = 0.5
         for mean in (-1, 0, 1):
             true = np.exp(-((x - mean) ** 2) / 2)
-            fit = fit_truncated_gaussian(true * mask[0], mask[0])
+            fit, misfit = fit_truncated_gaussian(true * mask[0], mask[0])
             np.testing.assert_allclose(fit, true / np.max(true), atol=1e-4)
+            self.assertLess(misfit, 1e-6)
             true = np.exp(-((x - mean) ** 2 + y[:, None] ** 2 - (x - mean) * y[:, None]) / 1.5)
-            fit = fit_truncated_gaussian(true * mask, mask)
+            fit, misfit = fit_truncated_gaussian(true * mask, mask)
             np.testing.assert_allclose(fit, true / np.max(true), atol=1e-3)
+            self.assertLess(misfit, 1e-6)
         with self.assertRaises(KDEError):
             fit_truncated_gaussian(np.eye(1, 20)[0], np.ones(20))
+
+    def test_misfit_statistic(self):
+        # should have unit mean for samples from a truncated Gaussian, much larger if clearly a different shape
+        rng = np.random.default_rng(5)
+        num, size = 1000, 60
+        mask = np.ones(size)
+        mask[0] = 0.5
+        grid = np.linspace(0, 4, size)
+        gauss = np.exp(-(grid**2) / 2) * mask
+        mixture = (np.exp(-(grid**2) / 2) + np.exp(-((grid / 0.3) ** 2) / 2) / 0.3) * mask
+        gauss2D = gauss[:, None] * np.exp(-((np.linspace(-4, 4, 50) - grid[:, None] / 2) ** 2) / 2)
+
+        def get_mean(prob, mask):
+            bins = rng.multinomial(num, prob.ravel() / np.sum(prob), 200).reshape((-1, *prob.shape))
+            return num * np.mean([fit_truncated_gaussian(x.astype(float), mask)[1] for x in bins])
+
+        self.assertAlmostEqual(get_mean(gauss, mask), 1, delta=0.35)
+        self.assertAlmostEqual(get_mean(gauss2D, mask[:, None] * np.ones(50)), 1, delta=0.2)
+        self.assertGreater(get_mean(mixture, mask), 3)
 
     def test_variance_factors(self):
         # compare with scatter between the estimates for uniform noise near an edge
@@ -565,6 +588,22 @@ class BoundaryShrinkageTest(unittest.TestCase):
             diff = MCSamples._smooth1DBins(bins, par, h, 1, 1)[0] - MCSamples._smooth1DBins(bins, par, 1.5 * h, 0, 0)[0]
             total += np.sum(widths * diff**2) / num
         self.assertAlmostEqual(total / ((interior / h + 2 * edge / (size - 1)) / N_eff), 1, delta=0.15)
+        # calculation should also be fast for high orders
+        self.assertGreater(boundary_difference_variance_factors(8)[0], interior)
+
+    def test_shrink_to_model(self):
+        x = np.linspace(0, 5, 100)
+        widths = np.ones(100)
+        model = np.exp(-(x**2) / 2)
+        density = model * (1 + 0.1 * np.cos(4 * x))
+        density /= np.sum(density)
+        # close to model if consistent, except in the tails
+        ratio = shrink_to_model(density, model, widths, 1) / model
+        self.assertLess(np.ptp(ratio[x < 1]) / ratio[0], 0.03)
+        np.testing.assert_allclose(ratio[x > 4], (density / model)[x > 4], rtol=0.03)
+        # unchanged if difference is not consistent with noise, or samples not consistent with the model
+        np.testing.assert_allclose(shrink_to_model(density, model, widths, 1e-8), density, rtol=1e-3)
+        np.testing.assert_allclose(shrink_to_model(density, model, widths, 1, misfit=100), density, rtol=1e-3)
 
     def test_shrinkage(self):
         rng = np.random.default_rng(10)
@@ -584,6 +623,14 @@ class BoundaryShrinkageTest(unittest.TestCase):
         # less noise when consistent with truncated Gaussian, little effect if not
         self.assertLess(get_ratio(normals, np.sqrt(2 / np.pi) * np.exp(-(grid**2) / 2)), 0.8)
         self.assertLess(get_ratio(rayleigh, grid * np.exp(-(grid**2) / 2)), 1.1)
+
+    def test_old_pickle(self):
+        # instances pickled by earlier versions do not have the setting
+        x = np.abs(np.random.default_rng(12).standard_normal(1000))
+        samples = MCSamples(samples=x, names=["x"], ranges={"x": [0, None]}, ignore_rows=0)
+        del samples.boundary_gaussian_shrinkage
+        samples = pickle.loads(pickle.dumps(samples))
+        self.assertAlmostEqual(samples.get1DDensity("x").Prob(0.0), 1, delta=0.1)
 
     def test_shrinkage_2D(self):
         x = np.random.default_rng(11).standard_normal((4000, 2))

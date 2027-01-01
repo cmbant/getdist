@@ -155,6 +155,9 @@ class MCSamples(Chains):
     Kernel Density estimates, parameter ranges and custom settings.
     """
 
+    # class default so that older pickled instances can still be used
+    boundary_gaussian_shrinkage: bool = True
+
     def __init__(
         self,
         root: str | None = None,
@@ -233,7 +236,6 @@ class MCSamples(Chains):
         self.num_bins_ND: int = 12
         self.boundary_correction_order: int = 1
         self.mult_bias_correction_order: int = 1
-        self.boundary_gaussian_shrinkage: bool = True
         self.max_corr_2D: float = 0.95
         self.use_effective_samples_2D = True
         self.contours = np.array([0.68, 0.95])
@@ -1802,12 +1804,15 @@ class MCSamples(Chains):
         ratio = 1.5
         widths = self._getEdgeWeights(par, bins.size)
         try:
-            fit = kde.fit_truncated_gaussian(bins, widths)
+            fit, misfit = kde.fit_truncated_gaussian(bins, widths)
+            misfit *= N_eff
+            if misfit > 40:
+                return P  # save time, since would have less than 1% weight
             model = fit * self._smooth1DBins(bins / fit, par, min(ratio * smooth_1D, bins.size // 2), 0, 0)[0]
             interior, edge = kde.boundary_difference_variance_factors(mult_bias_correction_order, 1, ratio)
             edge_density = (P[0] * par.has_limits_bot + P[-1] * par.has_limits_top) / np.sum(P * widths)
             variance = (interior / smooth_1D + edge * edge_density) / N_eff
-            return kde.shrink_to_model(P, model, widths, variance)
+            return kde.shrink_to_model(P, model, widths, variance, misfit)
         except kde.KDEError as e:
             logging.debug("Not using truncated Gaussian for %s: %s", par.name, e)
             return P
@@ -2068,7 +2073,10 @@ class MCSamples(Chains):
         if bool_mask is not None:
             widths[bool_mask] = 0
         try:
-            fit = kde.fit_truncated_gaussian(histbins, widths)
+            fit, misfit = kde.fit_truncated_gaussian(histbins, widths)
+            misfit *= N_eff
+            if misfit > 40:
+                return P  # save time, since would have less than 1% weight
             model = (
                 fit
                 * self._smooth2DBins(
@@ -2084,7 +2092,7 @@ class MCSamples(Chains):
                 + ry * (margey[0] * pary.has_limits_bot + margey[-1] * pary.has_limits_top)
             )
             variance = (interior + edge * edge_density / np.sum(margex)) / (N_eff * rx * ry * np.sqrt(1 - corr**2))
-            return kde.shrink_to_model(P, model, widths, variance)
+            return kde.shrink_to_model(P, model, widths, variance, misfit)
         except kde.KDEError as e:
             logging.debug("Not using truncated Gaussian for %s, %s: %s", parx.name, pary.name, e)
             return P
