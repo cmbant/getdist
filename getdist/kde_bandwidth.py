@@ -152,7 +152,7 @@ def optimize_bandwidth_scale(bins, smooth, variance, dim=1, max_scale=None, iter
     return scale
 
 
-def optimize_bandwidth_matrix(bins, smooth, variance, rx, ry, corr, max_width, min_width=0.8, sweeps=2):
+def optimize_bandwidth_matrix(bins, smooth, variance, rx, ry, corr, max_width, min_width=0.8, max_corr=1, sweeps=2):
     """
     Optimize shape and scale of a 2D bandwidth matrix, minimizing the estimated mean integrated squared error as for
     :func:`optimize_bandwidth_scale`, starting from an approximate solution that is also used for the pilot density.
@@ -165,6 +165,7 @@ def optimize_bandwidth_matrix(bins, smooth, variance, rx, ry, corr, max_width, m
     :param corr: starting correlation
     :param max_width: maximum value of rx and ry
     :param min_width: smallest width of the kernel in any direction
+    :param max_corr: maximum absolute value of the correlation
     :param sweeps: maximum number of times to update each parameter in turn
     :return: rx, ry, corr
     """
@@ -178,7 +179,7 @@ def optimize_bandwidth_matrix(bins, smooth, variance, rx, ry, corr, max_width, m
         x, y, c = widths(p)
         det = x * y * np.sqrt(1 - c**2)
         major_axis = np.sqrt((x**2 + y**2 + np.sqrt((x**2 - y**2) ** 2 + (2 * c * x * y) ** 2)) / 2)
-        if max(x, y) > max_width or det / major_axis < min_width:
+        if max(x, y) > max_width or det / major_axis < min_width or abs(c) > max_corr + 1e-8:
             return np.inf
         return np.sum((_normalized(smooth(pilot, x, y, c)) - pilot) ** 2) + variance / det
 
@@ -293,47 +294,61 @@ def fit_truncated_gaussian(bins, mask, max_iterations=50, max_log_range=8):
     nx, ny = np.array(terms).T
     nx2, ny2 = nx[:, None] + nx, ny[:, None] + ny
 
-    def get_moments(density):
-        return ypow.dot(density).dot(xpow.T)
+    def get_moments(density, step=1):
+        return ypow[:, ::step].dot(density).dot(xpow[:, ::step].T)
 
-    def get_log_density(c):
+    def get_log_density(c, step=1):
         quad = np.zeros((3, 3))
         quad[ny[:num_fit], nx[:num_fit]] = c
-        log_density = ypow[:3].T.dot(quad).dot(xpow[:3])
-        offset = np.max(log_density[mask > 0])
-        density = np.exp(np.minimum(log_density - offset, 0)) * mask
+        log_density = ypow[:3, ::step].T.dot(quad).dot(xpow[:3, ::step])
+        grid_mask = mask[::step, ::step]
+        offset = np.max(log_density[grid_mask > 0], initial=-np.inf)
+        density = np.exp(np.minimum(log_density - offset, 0)) * grid_mask
         norm = np.sum(density)
         return log_density - offset, density / norm, c.dot(target[:num_fit]) - offset - np.log(norm)
 
     target = get_moments(bins)[ny, nx]
-    log_density, density, loglike = get_log_density(coeffs)
-    for _ in range(max_iterations):
-        moments = get_moments(density)
-        mean = moments[ny, nx]
-        cov = moments[ny2, nx2] - np.outer(mean, mean)
-        all_grad = target - mean
-        grad = all_grad[:num_fit]
-        try:
-            delta = np.linalg.solve(cov[:num_fit, :num_fit], grad)
-            misfit = all_grad.dot(np.linalg.solve(cov, all_grad)) / (len(terms) - num_fit)
-        except np.linalg.LinAlgError as e:
-            raise KDEError("Truncated Gaussian fit failed") from e
-        improvement = grad.dot(delta)
-        if not np.isfinite(improvement):
-            break
-        if improvement < 1e-8:
-            return np.exp(np.clip(log_density, -max_log_range, 0)).reshape(shape), misfit
-        step = 1.0
-        while step > 1e-4:
-            new = get_log_density(coeffs + step * delta)
-            if new[2] > loglike + 1e-4 * step * improvement:
+
+    def maximize_likelihood(c, step=1, tolerance=1e-6):
+        # Newton iterations with line search
+        _, density, loglike = get_log_density(c, step)
+        for _ in range(max_iterations):
+            moments = get_moments(density, step)
+            mean = moments[ny, nx]
+            cov = moments[ny2, nx2] - np.outer(mean, mean)
+            all_grad = target - mean
+            grad = all_grad[:num_fit]
+            try:
+                delta = np.linalg.solve(cov[:num_fit, :num_fit], grad)
+                misfit = all_grad.dot(np.linalg.solve(cov, all_grad)) / (len(terms) - num_fit)
+            except np.linalg.LinAlgError as e:
+                raise KDEError("Truncated Gaussian fit failed") from e
+            improvement = grad.dot(delta)
+            if not np.isfinite(improvement):
                 break
-            step /= 2
-        else:
-            break
-        coeffs = coeffs + step * delta
-        log_density, density, loglike = new
-    raise KDEError("Truncated Gaussian fit did not converge")
+            if improvement < tolerance:
+                # include last step, so that the result does not depend on the starting point (converges quadratically)
+                return c + delta, get_log_density(c + delta, step)[0], misfit
+            scale = 1.0
+            while scale > 1e-4:
+                new = get_log_density(c + scale * delta, step)
+                if new[2] > loglike + 1e-4 * scale * improvement:
+                    break
+                scale /= 2
+            else:
+                break
+            c = c + scale * delta
+            _, density, loglike = new
+        raise KDEError("Truncated Gaussian fit did not converge")
+
+    if min(bins.shape) > 128:
+        # quickly get a good starting point using only a subset of the bins to integrate the density
+        try:
+            coeffs = maximize_likelihood(coeffs, min(bins.shape) // 64, 1e-4)[0]
+        except KDEError:
+            pass
+    _, log_density, misfit = maximize_likelihood(coeffs)
+    return np.exp(np.clip(log_density, -max_log_range, 0)).reshape(shape), misfit
 
 
 def shrink_to_model(density, model, widths, variance, misfit=0, threshold=3, misfit_threshold=4, tail_density=0.05):

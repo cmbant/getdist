@@ -2,6 +2,7 @@ import os
 import pickle
 import tempfile
 import unittest
+import unittest.mock
 
 import numpy as np
 
@@ -504,7 +505,9 @@ class OptimizeBandwidthTest(unittest.TestCase):
             samples = MCSamples(samples=x, names=["x", "y"], ignore_rows=0)
             matrices = []
             optimize = samples._optimizeBandwidth2D
-            samples._optimizeBandwidth2D = lambda *args: matrices.append(optimize(*args)) or matrices[-1]
+            samples._optimizeBandwidth2D = lambda *args, **kwargs: (
+                matrices.append(optimize(*args, **kwargs)) or matrices[-1]
+            )
             density = samples.get2DDensity(*params)
             density.normalize()
             return matrices[0], density
@@ -515,6 +518,62 @@ class OptimizeBandwidthTest(unittest.TestCase):
         self.assertLess(np.sum((P - true) ** 2) / np.sum(true**2), 0.004)
         # should not depend on the order of the parameters
         np.testing.assert_allclose(bandwidth_and_density(("y", "x"))[0], (hy, hx, corr), atol=0.03)
+
+    def test_tight_correlation(self):
+        # optimization uses sheared parameters, leaving a parameter with limits unchanged
+        rng = np.random.default_rng(13)
+        x = rng.standard_normal((6000, 2))
+        x[:, 1] = 0.99 * x[:, 0] + np.sqrt(1 - 0.99**2) * x[:, 1]
+        for x_min in (None, 0):
+            x = x[x[:, 0] > (-np.inf if x_min is None else x_min)]
+            samples = MCSamples(samples=x, names=["x", "y"], ranges={"x": [x_min, None]}, ignore_rows=0)
+            for names in (("x", "y"), ("y", "x")):
+                density = samples.get2DDensityGridData(*names)
+                density.normalize()
+                X, Y = np.meshgrid(density.x, density.y)
+                if x_min is not None and names[0] == "y":
+                    X = Y
+                    Y = np.meshgrid(density.x, density.y)[0]
+                true = np.exp(-(X**2 + Y**2 - 2 * 0.99 * X * Y) / 2 / (1 - 0.99**2))
+                if x_min is not None:
+                    true[X < x_min] = 0
+                true /= density.integrate(true)
+                self.assertLess(np.sum((density.P - true) ** 2) / np.sum(true**2), 0.01)
+
+    def test_max_correlation(self):
+        # kernel correlation limited by setting, even where that is far from optimal
+        x = np.random.default_rng(14).standard_normal((3000, 2))
+        x[:, 1] += 2 * x[:, 0]
+        for max_corr in (0, 0.3, 0.85):
+            samples = MCSamples(samples=x, names=["x", "y"], ignore_rows=0, settings={"max_corr_2D": max_corr})
+            with unittest.mock.patch.object(samples, "_smooth2DBins", wraps=samples._smooth2DBins) as smooth:
+                samples.get2DDensity("x", "y")
+            corrs = [call.args[5] for call in smooth.call_args_list]
+            self.assertLessEqual(np.max(np.abs(corrs)), max_corr + 1e-6)
+
+    def test_edge_moments(self):
+        # direct calculation for limits should agree with convolutions used for general mask functions
+        x = np.random.default_rng(15).standard_normal((3000, 2))
+        x[:, 1] += x[:, 0]
+        ranges = {"none": [None, None], "lower": [-0.5, None], "upper": [None, 1], "both": [-1, 1.2]}
+        for xrange in ranges.values():
+            for yrange in ranges.values():
+                keep = np.ones(len(x), dtype=bool)
+                for col, (low, high) in enumerate((xrange, yrange)):
+                    keep &= (x[:, col] > (-np.inf if low is None else low)) & (
+                        x[:, col] < (np.inf if high is None else high)
+                    )
+                samples = MCSamples(samples=x[keep], names=["x", "y"], ranges={"x": xrange, "y": yrange}, ignore_rows=0)
+                for scale in (0.15, 0.6):
+                    for order in (0, 1):
+                        kwargs = {
+                            "smooth_scale_2D": scale,
+                            "fine_bins_2D": 64,
+                            "boundary_correction_order": order,
+                        }
+                        direct = samples.get2DDensityGridData("x", "y", **kwargs)
+                        general = samples.get2DDensityGridData("x", "y", mask_function=lambda *_args: None, **kwargs)
+                        np.testing.assert_allclose(direct.P, general.P, atol=1e-7)
 
     def test_mask_function(self):
         x = np.random.default_rng(9).standard_normal((4000, 2))
