@@ -581,6 +581,7 @@ class MCSamples(Chains):
 
         for par in self.paramNames.names:
             par.N_eff_kde = None
+            par.range_confids = None
 
         # Get ND confidence region
         self._setLikeStats()
@@ -1542,6 +1543,7 @@ class MCSamples(Chains):
         min_widths=None,
     ):
         # Get optimized bandwidth matrix. For speed use only enough bins to resolve the kernel.
+        corr = np.clip(corr, -self.max_corr_2D, self.max_corr_2D)
         x, y = self.samples[:, paramx], self.samples[:, paramy]
         sheared = abs(corr) > 0.8 and not mask_function and not parx.periodic and not pary.periodic
         if sheared and not (parx.has_limits and pary.has_limits):
@@ -1568,6 +1570,7 @@ class MCSamples(Chains):
                 max_bins,
                 boundary_correction_order,
                 mult_bias_correction_order,
+                slope=slope,
             )
             cov = corr * hx * hy + slope * hx**2
             hy = np.sqrt(hy**2 + 2 * slope * corr * hx * hy + (slope * hx) ** 2)
@@ -1594,8 +1597,10 @@ class MCSamples(Chains):
             rx, ry = hx / min_widths[0], hy / min_widths[1]
             cov = corr * rx * ry
             smallest = (rx**2 + ry**2 - np.sqrt((rx**2 - ry**2) ** 2 + 4 * cov**2)) / 2
-            if smallest < 1:
-                rx, ry = np.sqrt(rx**2 + 1 - smallest), np.sqrt(ry**2 + 1 - smallest)
+            # (more than about half a bin would noticeably over-smooth narrow features that are only just resolved)
+            extra = 0.5**2 - smallest
+            if extra > 0:
+                rx, ry = np.sqrt(rx**2 + extra), np.sqrt(ry**2 + extra)
                 return rx * min_widths[0], ry * min_widths[1], cov / (rx * ry)
         return hx, hy, corr
 
@@ -1613,7 +1618,9 @@ class MCSamples(Chains):
         boundary_correction_order,
         mult_bias_correction_order,
         mask_function=None,
+        slope=0,
     ):
+        # If non-zero, slope is the shear of the parameters, needed to limit the correlation of the unsheared kernel
         ranges = [self._binSamples(param[:1], par, 2)[1] for param, par in ((x, parx), (y, pary))]
         width = min(hx / ranges[0], hy / ranges[1]) * np.sqrt(1 - corr**2)
         num_bins = int(min(max_bins, max(48, 2.5 / width)))
@@ -1660,7 +1667,15 @@ class MCSamples(Chains):
                 max_scale=max_width / max(rx, ry),
             )
             rx, ry, corr = kde.optimize_bandwidth_matrix(
-                bins, smooth, variance, rx * scale, ry * scale, corr, max_width, max_corr=self.max_corr_2D
+                bins,
+                smooth,
+                variance,
+                rx * scale,
+                ry * scale,
+                corr,
+                max_width,
+                max_corr=self.max_corr_2D,
+                slope=slope * finewidthx / finewidthy,
             )
             return rx * finewidthx, ry * finewidthy, corr
         except kde.KDEError as e:
@@ -1682,14 +1697,16 @@ class MCSamples(Chains):
         par.mean = mean
         par.param_min = np.min(paramVec)
         par.param_max = np.max(paramVec)
-        paramConfid = paramConfid or self.initParamConfidenceData(paramVec)
         # sigma_range is estimate related to shape of structure in the distribution = std dev for Gaussian
         # search for peaks using quantiles,
         # e.g. like simplified version of Janssen 95 (https://dx.doi.org/10.1080/10485259508832654)
-        confid_points = np.linspace(0.1, 0.9, 9)
-        confids = self.confidence(
-            paramConfid, np.array([self.range_confidence, 1 - self.range_confidence] + list(confid_points))
-        )
+        points = [self.range_confidence, 1 - self.range_confidence, *np.linspace(0.1, 0.9, 9)]
+        cached = getattr(par, "range_confids", None)
+        if cached is None or cached[0] != points:
+            # only do once until the samples change, as requires sorting the samples
+            paramConfid = paramConfid or self.initParamConfidenceData(paramVec)
+            cached = par.range_confids = points, self.confidence(paramConfid, np.array(points))
+        confids = cached[1].copy()
         par.range_min, par.range_max = confids[0:2]
         confids[1:-1] = confids[2:]
         confids[0] = par.param_min
@@ -1855,7 +1872,8 @@ class MCSamples(Chains):
             self.density1D[par.name] = density1D
 
         if meanlikes:
-            ix = density1D.P > 0
+            # density can extend further than the smoothed samples if shrunk toward a Gaussian
+            ix = (density1D.P > 0) & (rawbins > 0)
             finebinlikes[ix] /= density1D.P[ix]
             binlikes = convolve(finebinlikes)
             binlikes[ix] *= density1D.P[ix] / rawbins[ix]
@@ -2177,7 +2195,8 @@ class MCSamples(Chains):
                     A = a11**2 - a02 * a20
                     Ax = a10 * a02 - a01 * a11
                     Ay = a01 * a20 - a10 * a11
-                    corrected = (P[ix] * A + xP * Ax + yP * Ay) / denom
+                    # (can be exactly zero where the kernel only overlaps a few allowed bins)
+                    corrected = np.divide(P[ix] * A + xP * Ax + yP * Ay, denom, out=normed.copy(), where=denom != 0)
                     corrected_bins[region][ix] = normed * np.exp(np.minimum(corrected / normed, 4) - 1)
                 bins2D = corrected_bins
             else:

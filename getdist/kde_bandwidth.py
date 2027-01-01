@@ -152,7 +152,9 @@ def optimize_bandwidth_scale(bins, smooth, variance, dim=1, max_scale=None, iter
     return scale
 
 
-def optimize_bandwidth_matrix(bins, smooth, variance, rx, ry, corr, max_width, min_width=0.8, max_corr=1, sweeps=2):
+def optimize_bandwidth_matrix(
+    bins, smooth, variance, rx, ry, corr, max_width, min_width=0.8, max_corr=1, sweeps=2, slope=0
+):
     """
     Optimize shape and scale of a 2D bandwidth matrix, minimizing the estimated mean integrated squared error as for
     :func:`optimize_bandwidth_scale`, starting from an approximate solution that is also used for the pilot density.
@@ -165,13 +167,14 @@ def optimize_bandwidth_matrix(bins, smooth, variance, rx, ry, corr, max_width, m
     :param corr: starting correlation
     :param max_width: maximum value of rx and ry
     :param min_width: smallest width of the kernel in any direction
-    :param max_corr: maximum absolute value of the correlation
+    :param max_corr: maximum absolute value of the correlation (after undoing any shear)
     :param sweeps: maximum number of times to update each parameter in turn
+    :param slope: if bins are in sheared coordinates (x, y - slope*x), slope in units of the bin widths
     :return: rx, ry, corr
     """
     pilot = _normalized(smooth(bins, rx, ry, corr))
 
-    # use log scale, log axis ratio and Fisher-transformed correlation, so symmetric under swapping or flipping axes
+    # use log scale, log axis ratio and Fisher-transformed correlation, so steps are equivalent when swapping or flipping axes
     def widths(p):
         return np.exp(p[0] + p[1]), np.exp(p[0] - p[1]), np.tanh(p[2])
 
@@ -179,7 +182,8 @@ def optimize_bandwidth_matrix(bins, smooth, variance, rx, ry, corr, max_width, m
         x, y, c = widths(p)
         det = x * y * np.sqrt(1 - c**2)
         major_axis = np.sqrt((x**2 + y**2 + np.sqrt((x**2 - y**2) ** 2 + (2 * c * x * y) ** 2)) / 2)
-        if max(x, y) > max_width or det / major_axis < min_width or abs(c) > max_corr + 1e-8:
+        unsheared_corr = (c * y + slope * x) / np.sqrt(y**2 + 2 * slope * c * x * y + (slope * x) ** 2)
+        if max(x, y) > max_width or det / major_axis < min_width or abs(unsheared_corr) > max_corr + 1e-8:
             return np.inf
         return np.sum((_normalized(smooth(pilot, x, y, c)) - pilot) ** 2) + variance / det
 

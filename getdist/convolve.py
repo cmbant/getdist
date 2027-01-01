@@ -406,7 +406,7 @@ def convolveFFTn(in1, in2, mode="same", largest_size=0, cache=None, yfft=None, x
     s2 = np.array(in2.shape)
     size = s1 + s2 - 1
     # output is only wanted from start, so can allow wrapping of the padded arrays into the part that is not used
-    start = {"full": 0, "same": (s2 - 1) // 2, "valid": s2 - 1}[mode]
+    start = {"full": 0 * s2, "same": (s2 - 1) // 2, "valid": s2 - 1}[mode]
     fsize = nearestFFTnumber(np.maximum(largest_size, np.maximum(np.maximum(s1, s2), size - start)))
     axes = list(range(-len(fsize), 0))
     if cache is not None:

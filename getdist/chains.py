@@ -644,7 +644,9 @@ class WeightedSamples:
         if scales is not None:
             rescale = np.asarray(scales) / np.sqrt(np.diag(cov))
             cov *= np.outer(rescale, rescale)
-        d1, d2 = np.linalg.solve(np.linalg.cholesky(cov) * h, np.vstack((d1, d2)))
+        L = np.linalg.cholesky(cov) * h
+        d1 = d1 / L[0, 0]
+        d2 = (d2 - L[1, 0] * d1) / L[1, 1]
 
         def pair_diff2(k, stride=1):
             return (d1[k::stride] - d1[:-k:stride]) ** 2 + (d2[k::stride] - d2[:-k:stride]) ** 2

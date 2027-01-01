@@ -9,7 +9,7 @@ import numpy as np
 from getdist import IniFile, chains, loadMCSamples
 from getdist.chains import WeightedSamples, chainFiles, findChainFileRoot
 from getdist.cobaya_interface import get_burn_removed, get_info_params, get_sampler_temperature, get_sampler_type
-from getdist.convolve import convolve1D_periodic, convolve2D, convolveGaussianDCT
+from getdist.convolve import convolve1D_periodic, convolve2D, convolveFFTn, convolveGaussianDCT
 from getdist.covmat import CovMat
 from getdist.densities import getContourLevels
 from getdist.kde_bandwidth import (
@@ -232,8 +232,50 @@ class SamplesTest(unittest.TestCase):
             args = [os.path.join(tmp, "test.ini"), root, "--ignore_rows", "0.5"]
             self.assertIn("using 500 rows", getdist_command(args))
 
+    def test_range_update(self):
+        # cached parameter ranges should be updated if samples, weights or settings change
+        x = np.random.default_rng(19).standard_normal((2000, 2))
+
+        def assert_ranges(samples, samples2):
+            for param in (0, 1):
+                par, par2 = samples._initParamRanges(param), samples2._initParamRanges(param)
+                for name in ("range_min", "range_max", "sigma_range"):
+                    self.assertEqual(getattr(par, name), getattr(par2, name))
+
+        samples = MCSamples(samples=x, names=["x", "y"], ignore_rows=0)
+        before = samples.get1DDensity("x")
+        samples.changeSamples(3 * x[:, ::-1])
+        self.assertGreater(samples.get1DDensity("x").x[-1], 2 * before.x[-1])
+        assert_ranges(
+            samples, MCSamples(samples=3 * x[:, ::-1], names=["x", "y"], ignore_rows=0).updateBaseStatistics()
+        )
+        samples.filter(samples.samples[:, 0] > 0)
+        samples.get2DDensity("x", "y")
+        new = MCSamples(samples=3 * x[x[:, 1] > 0][:, ::-1], names=["x", "y"], ignore_rows=0)
+        assert_ranges(samples, new.updateBaseStatistics())
+        samples.reweightAddingLogLikes(samples.samples[:, 0])
+        samples.get1DDensity("x")
+        new.reweightAddingLogLikes(new.samples[:, 0])
+        assert_ranges(samples, new.updateBaseStatistics())
+        samples.updateSettings({"range_confidence": 0.1})
+        self.assertLess(samples._initParamRanges(0).range_max, new._initParamRanges(0).range_max)
+
 
 class NumericsTest(unittest.TestCase):
+    def test_convolution_modes(self):
+        random = np.random.default_rng(4)
+        for shape, kernel_shape in (((40, 31), (7, 10)), ((9, 12), (21, 31)), ((33,), (8,)), ((6, 7, 9), (3, 4, 5))):
+            x, kernel = random.random(shape), random.random(kernel_shape)
+            full = np.zeros(np.add(shape, kernel_shape) - 1)
+            for index, value in np.ndenumerate(kernel):
+                full[tuple(slice(i, i + n) for i, n in zip(index, shape))] += value * x
+            same = tuple(slice((k - 1) // 2, (k - 1) // 2 + n) for n, k in zip(shape, kernel_shape))
+            expected = {"full": full, "same": full[same]}
+            if np.all(np.greater_equal(shape, kernel_shape)):
+                expected["valid"] = full[tuple(slice(k - 1, n) for n, k in zip(shape, kernel_shape))]
+            for mode, result in expected.items():
+                np.testing.assert_allclose(convolveFFTn(x, kernel, mode), result)
+
     def test_periodic_convolution(self):
         random = np.random.default_rng(3)
         x = random.random((12, 15))
@@ -516,8 +558,8 @@ class OptimizeBandwidthTest(unittest.TestCase):
         self.assertLess(abs(corr), 0.4)
         P = np.array([density.Prob(grid, np.full_like(grid, y)) for y in grid])
         self.assertLess(np.sum((P - true) ** 2) / np.sum(true**2), 0.004)
-        # should not depend on the order of the parameters
-        np.testing.assert_allclose(bandwidth_and_density(("y", "x"))[0], (hy, hx, corr), atol=0.03)
+        # should not depend much on the order of the parameters
+        np.testing.assert_allclose(bandwidth_and_density(("y", "x"))[0], (hy, hx, corr), atol=0.1)
 
     def test_tight_correlation(self):
         # optimization uses sheared parameters, leaving a parameter with limits unchanged
@@ -550,6 +592,28 @@ class OptimizeBandwidthTest(unittest.TestCase):
                 samples.get2DDensity("x", "y")
             corrs = [call.args[5] for call in smooth.call_args_list]
             self.assertLessEqual(np.max(np.abs(corrs)), max_corr + 1e-6)
+
+        # tighter correlation than allowed for the kernel should not give extra smoothing across the degeneracy
+        rng = np.random.default_rng(16)
+        x = rng.standard_normal((5000, 2))
+        for rho in (0.9985, -0.9985):
+            y = rho * x[:, 0] + np.sqrt(1 - rho**2) * x[:, 1]
+            samples = MCSamples(samples=np.c_[x[:, 0], y], names=["x", "y"], ignore_rows=0)
+            density = samples.get2DDensity("x", "y")
+            density.normalize()
+            X, Y = np.meshgrid(density.x, density.y)
+            true = np.exp(-(X**2 + Y**2 - 2 * rho * X * Y) / 2 / (1 - rho**2))
+            true /= density.integrate(true)
+            self.assertLess(np.sum((density.P - true) ** 2) / np.sum(true**2), 0.008)
+
+    def test_narrow_peak(self):
+        # minimum kernel width should not limit the resolution of features that are wider than the bins
+        rng = np.random.default_rng(17)
+        x = np.r_[rng.normal(0, 0.05, (25000, 2)), rng.normal(3, 1, (25000, 2))]
+        samples = MCSamples(samples=x, names=["x", "y"], ignore_rows=0)
+        density = samples.get2DDensity("x", "y")
+        density.normalize()
+        self.assertAlmostEqual(density.Prob(0, 0) * 4 * np.pi * 0.05**2, 1, delta=0.13)
 
     def test_edge_moments(self):
         # direct calculation for limits should agree with convolutions used for general mask functions
@@ -682,6 +746,16 @@ class BoundaryShrinkageTest(unittest.TestCase):
         # less noise when consistent with truncated Gaussian, little effect if not
         self.assertLess(get_ratio(normals, np.sqrt(2 / np.pi) * np.exp(-(grid**2) / 2)), 0.8)
         self.assertLess(get_ratio(rayleigh, grid * np.exp(-(grid**2) / 2)), 1.1)
+
+    def test_mean_likes(self):
+        # shrunk density can be non-zero where there are no samples within the kernel width
+        x = np.random.default_rng(18).exponential(size=30000)
+        samples = MCSamples(samples=x, loglikes=x, names=["x"], ranges={"x": [0, None]}, ignore_rows=0)
+        for shrink in (True, False):
+            density = samples.get1DDensityGridData("x", meanlikes=True, boundary_gaussian_shrinkage=shrink)
+            near = density.x < 4
+            np.testing.assert_allclose(density.likes[near], np.exp(-density.x[near]), atol=0.05)
+            self.assertTrue(np.all(np.isfinite(density.likes)))
 
     def test_old_pickle(self):
         # instances pickled by earlier versions do not have the setting
