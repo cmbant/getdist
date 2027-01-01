@@ -10,8 +10,14 @@ from getdist.cobaya_interface import get_burn_removed, get_info_params, get_samp
 from getdist.convolve import convolve1D_periodic, convolve2D, convolveGaussianDCT
 from getdist.covmat import CovMat
 from getdist.densities import getContourLevels
-from getdist.kde_bandwidth import multiplicative_bias_variance_factor
+from getdist.kde_bandwidth import (
+    KDEError,
+    boundary_difference_variance_factors,
+    fit_truncated_gaussian,
+    multiplicative_bias_variance_factor,
+)
 from getdist.mcsamples import MCSamples
+from getdist.paramnames import ParamInfo
 from getdist.types import BestFit, NumberFormatter, ResultTable
 from getdist.yaml_tools import yaml_load
 
@@ -521,7 +527,72 @@ class OptimizeBandwidthTest(unittest.TestCase):
 
         samples = MCSamples(samples=x, names=["x", "y"], ignore_rows=0)
         density = samples.get2DDensityGridData("x", "y", mask_function=mask_function)
-        self.assertLessEqual(len(calls), 2)
+        self.assertLessEqual(len(calls), 3)
         density.normalize()
         self.assertAlmostEqual(density.Prob(0.3, 0.0), np.exp(-0.045) / np.pi, delta=0.05)
         self.assertAlmostEqual(density.Prob(-1.0, 1.0), 0)
+
+
+class BoundaryShrinkageTest(unittest.TestCase):
+    def test_truncated_gaussian_fit(self):
+        x, y = np.linspace(0, 3, 60), np.linspace(-4, 4, 80)
+        mask = np.ones((80, 60))
+        mask[:, 0] = 0.5
+        for mean in (-1, 0, 1):
+            true = np.exp(-((x - mean) ** 2) / 2)
+            fit = fit_truncated_gaussian(true * mask[0], mask[0])
+            np.testing.assert_allclose(fit, true / np.max(true), atol=1e-4)
+            true = np.exp(-((x - mean) ** 2 + y[:, None] ** 2 - (x - mean) * y[:, None]) / 1.5)
+            fit = fit_truncated_gaussian(true * mask, mask)
+            np.testing.assert_allclose(fit, true / np.max(true), atol=1e-3)
+        with self.assertRaises(KDEError):
+            fit_truncated_gaussian(np.eye(1, 20)[0], np.ones(20))
+
+    def test_variance_factors(self):
+        # compare with scatter between the estimates for uniform noise near an edge
+        rng = np.random.default_rng(2)
+        interior, edge = boundary_difference_variance_factors(1)
+        num, size, h, N_eff = 200, 400, 20, 1e6
+        par = ParamInfo(name="x")
+        par.has_limits_bot = par.has_limits = True
+        par.has_limits_top = True
+        par.periodic = False
+        widths = MCSamples._getEdgeWeights(par, size)
+        mean = widths / np.sum(widths)
+        total = 0
+        for _ in range(num):
+            bins = np.maximum(mean + np.sqrt(mean / N_eff) * rng.standard_normal(size), 0)
+            diff = MCSamples._smooth1DBins(bins, par, h, 1, 1)[0] - MCSamples._smooth1DBins(bins, par, 1.5 * h, 0, 0)[0]
+            total += np.sum(widths * diff**2) / num
+        self.assertAlmostEqual(total / ((interior / h + 2 * edge / (size - 1)) / N_eff), 1, delta=0.15)
+
+    def test_shrinkage(self):
+        rng = np.random.default_rng(10)
+        grid = np.linspace(0, 4, 100)
+        normals = np.abs(rng.standard_normal((10, 3000)))
+        rayleigh = np.sqrt(rng.chisquare(2, (10, 3000)))
+
+        def get_error(x, pdf, shrink):
+            samples = MCSamples(samples=x, names=["x"], ranges={"x": [0, None]}, ignore_rows=0)
+            density = samples.get1DDensityGridData("x", boundary_gaussian_shrinkage=shrink)
+            density.normalize()
+            return np.sum((density.Prob(grid) - pdf) ** 2)
+
+        def get_ratio(sets, pdf):
+            return sum(get_error(x, pdf, True) for x in sets) / sum(get_error(x, pdf, False) for x in sets)
+
+        # less noise when consistent with truncated Gaussian, little effect if not
+        self.assertLess(get_ratio(normals, np.sqrt(2 / np.pi) * np.exp(-(grid**2) / 2)), 0.8)
+        self.assertLess(get_ratio(rayleigh, grid * np.exp(-(grid**2) / 2)), 1.1)
+
+    def test_shrinkage_2D(self):
+        x = np.random.default_rng(11).standard_normal((4000, 2))
+        x[:, 0] = np.abs(x[:, 0])
+        samples = MCSamples(samples=x, names=["x", "y"], ranges={"x": [0, None]}, ignore_rows=0)
+        errors = []
+        for shrink in (True, False):
+            density = samples.get2DDensityGridData("x", "y", boundary_gaussian_shrinkage=shrink)
+            density.normalize()
+            X, Y = np.meshgrid(density.x, density.y)
+            errors.append(np.sum((density.P - np.exp(-(X**2 + Y**2) / 2) / np.pi) ** 2))
+        self.assertLess(errors[0], 0.8 * errors[1])

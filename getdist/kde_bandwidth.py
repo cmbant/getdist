@@ -1,5 +1,6 @@
 import logging
 import warnings
+from functools import lru_cache
 from math import comb
 
 import numpy as np
@@ -205,6 +206,147 @@ def optimize_bandwidth_matrix(bins, smooth, variance, rx, ry, corr, max_width, m
         if best > last * 0.99:
             break
     return widths(params)
+
+
+@lru_cache
+def boundary_difference_variance_factors(order, dim=1, ratio=1.5):
+    """
+    Variance of the difference between two density estimates from the same samples: one with linear boundary correction
+    and multiplicative bias correction, and one with just normalization by the kernel overlap with the allowed region,
+    using a kernel wider by a factor of ratio. For unit total probability and unit kernel covariance, the
+    variance/N_eff integrates to interior + edge*p, where p is the density normal to the edge (at the edge).
+
+    :param order: multiplicative bias correction order
+    :param dim: number of dimensions
+    :param ratio: ratio of the kernel widths
+    :return: interior, edge factors
+    """
+    h = 8  # kernel width in grid units
+    size = 2 * (round(2.5 * h * (order + 2)) + round(2.5 * h * ratio))
+    mid = size // 2
+    offsets = np.arange(size) - np.arange(size)[:, None]
+    mask = np.ones(size)
+    mask[0] = 0.5
+
+    def get_kernel(width):
+        kernel = np.exp(-((offsets / width) ** 2) / 2) * (np.abs(offsets) <= round(2.5 * width))
+        kernel /= np.sum(kernel[mid])
+        moments = [(kernel * offsets**k).dot(mask) for k in range(3)]
+        # only include the one edge
+        for moment, value in zip(moments, (1, 0, moments[2][mid])):
+            moment[mid:] = value
+        return kernel, moments
+
+    # Linear response to noise normal to the edge, for each Gaussian variance parallel to the edge
+    kernel, (a0, a1, a2) = get_kernel(h)
+    linear = (kernel * a2[:, None] - kernel * offsets * a1[:, None]) / (a0 * a2 - a1**2)[:, None]
+    kernel /= a0[:, None]
+    terms = [(linear, 1)]
+    for _ in range(order):
+        terms += [(kernel, 1)] + [(-(kernel * mask).dot(term), var + 1) for term, var in terms]
+    wide_kernel, moments = get_kernel(h * ratio)
+    terms.append((-wide_kernel / moments[0][:, None], ratio**2))
+    variance = sum(
+        (term1 * term2).dot(mask) * (2 * np.pi * (var1 + var2)) ** (-(dim - 1) / 2)
+        for term1, var1 in terms
+        for term2, var2 in terms
+    )
+    return variance[mid] * h, np.sum(((variance - variance[mid]) * mask)[:mid])
+
+
+def fit_truncated_gaussian(bins, mask, max_iterations=50, max_log_range=8):
+    """
+    Maximum likelihood fit of a Gaussian (exponential of a general quadratic, so not necessarily with a maximum) to
+    1D or 2D binned samples, where the samples are restricted to the region where mask is non-zero.
+
+    :param bins: 1D or 2D array of binned sample weights
+    :param mask: array of relative size of each bin that is allowed by the prior
+    :param max_iterations: maximum number of Newton iterations
+    :param max_log_range: lower limit on the log of the returned density
+    :return: array of the density of the fit at each bin (relative to the maximum in the allowed region)
+    """
+    shape = bins.shape
+    bins, mask = np.atleast_2d(bins), np.atleast_2d(mask)
+    bins = bins / np.sum(bins)
+    powers = []
+    for axis, size in enumerate(bins.shape):
+        x = np.arange(size)
+        marge = np.sum(bins, axis=1 - axis)
+        mean = marge.dot(x)
+        var = marge.dot((x - mean) ** 2)
+        if size > 1 and not var > 0:
+            raise KDEError("No variance in samples for truncated Gaussian fit")
+        powers.append(((x - mean) / np.sqrt(var or 1)) ** np.arange(5)[:, None])
+    ypow, xpow = powers
+    terms = [(1, 0), (2, 0)]
+    if shape != bins.shape:
+        coeffs = np.array([0, -0.5])
+    else:
+        terms += [(0, 1), (0, 2), (1, 1)]
+        coeffs = np.array([0, -0.5, 0, -0.5, 0])
+    nx, ny = np.array(terms).T
+    nx2, ny2 = nx[:, None] + nx, ny[:, None] + ny
+
+    def get_moments(density):
+        return ypow.dot(density).dot(xpow.T)
+
+    def get_log_density(c):
+        quad = np.zeros((3, 3))
+        quad[ny, nx] = c
+        log_density = ypow[:3].T.dot(quad).dot(xpow[:3])
+        offset = np.max(log_density[mask > 0])
+        density = np.exp(np.minimum(log_density - offset, 0)) * mask
+        norm = np.sum(density)
+        return log_density - offset, density / norm, c.dot(target) - offset - np.log(norm)
+
+    target = get_moments(bins)[ny, nx]
+    log_density, density, loglike = get_log_density(coeffs)
+    for _ in range(max_iterations):
+        moments = get_moments(density)
+        mean = moments[ny, nx]
+        grad = target - mean
+        try:
+            delta = np.linalg.solve(moments[ny2, nx2] - np.outer(mean, mean), grad)
+        except np.linalg.LinAlgError as e:
+            raise KDEError("Truncated Gaussian fit failed") from e
+        improvement = grad.dot(delta)
+        if not np.isfinite(improvement):
+            break
+        if improvement < 1e-8:
+            return np.exp(np.clip(log_density, -max_log_range, 0)).reshape(shape)
+        step = 1.0
+        while step > 1e-4:
+            new = get_log_density(coeffs + step * delta)
+            if new[2] > loglike + 1e-4 * step * improvement:
+                break
+            step /= 2
+        else:
+            break
+        coeffs = coeffs + step * delta
+        log_density, density, loglike = new
+    raise KDEError("Truncated Gaussian fit did not converge")
+
+
+def shrink_to_model(density, model, widths, variance, threshold=2):
+    """
+    Combine a density estimate with a less noisy, but more model dependent, estimate. The model is used if the
+    difference is consistent with the expected sampling noise, with very little effect if the difference is much larger.
+
+    :param density: array of density values
+    :param model: array of values of the model-dependent density estimate
+    :param widths: relative sizes of the bins
+    :param variance: expected sum of the squared difference (times the widths) due to sampling noise only, for
+                     densities that are normalized to sum to one
+    :param threshold: ratio of the squared difference to variance at which to give the two estimates equal weight
+    :return: array of the combined density, normalized to sum to one (accounting for the widths)
+    """
+    density = density / np.sum(density * widths)
+    model = model / np.sum(model * widths)
+    diff = density - model
+    ratio = (np.sum(diff**2 * widths) / (variance * threshold)) ** 2
+    if not np.isfinite(ratio):
+        raise KDEError("Cannot compare density with model")
+    return model + diff * (ratio / (1 + ratio))
 
 
 def bin_samples(samples, range_min=None, range_max=None, nbins=2046, edge_fac=0.1):

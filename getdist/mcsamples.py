@@ -233,6 +233,7 @@ class MCSamples(Chains):
         self.num_bins_ND: int = 12
         self.boundary_correction_order: int = 1
         self.mult_bias_correction_order: int = 1
+        self.boundary_gaussian_shrinkage: bool = True
         self.max_corr_2D: float = 0.95
         self.use_effective_samples_2D = True
         self.contours = np.array([0.68, 0.95])
@@ -409,6 +410,7 @@ class MCSamples(Chains):
 
         ini.setAttr("boundary_correction_order", self, 1)
         ini.setAttr("mult_bias_correction_order", self, 1)
+        ini.setAttr("boundary_gaussian_shrinkage", self, True)
 
         ini.setAttr("num_bins_ND", self)
 
@@ -1345,6 +1347,25 @@ class MCSamples(Chains):
             logging.warning("Using rule of thumb bandwidth for %s: %s", par.name, e)
             return 1.0
 
+    def _get2DNeff(self, parx, pary, paramx, paramy, corr, use_2D_Neff=None):
+        N_eff = min(self._get1DNeff(parx, paramx), self._get1DNeff(pary, paramy))
+        if (
+            (use_2D_Neff if use_2D_Neff is not None else self.use_effective_samples_2D)
+            and abs(corr) < 0.999
+            and getattr(parx, "N_eff_kde_width", None)
+            and getattr(pary, "N_eff_kde_width", None)
+        ):
+            # Pairs of samples only contribute if close in both parameters, so N_eff can be larger than in 1D.
+            # Only depends weakly on kernel width, so good enough to use 1D widths with scaling to 2D.
+            N_eff = self.getEffectiveSamplesGaussianKDE_2d(
+                paramx,
+                paramy,
+                h=N_eff ** (1.0 / 5 - 1.0 / 6),
+                maxoff=max(parx.N_eff_kde_maxoff, pary.N_eff_kde_maxoff),
+                scales=(parx.N_eff_kde_width, pary.N_eff_kde_width),
+            )
+        return N_eff
+
     def getAutoBandwidth2D(
         self,
         bins,
@@ -1393,22 +1414,7 @@ class MCSamples(Chains):
         :return: kernel density bandwidth matrix in parameter units
         """
         if N_eff is None:
-            N_eff = min(self._get1DNeff(parx, paramx), self._get1DNeff(pary, paramy))
-            if (
-                (use_2D_Neff if use_2D_Neff is not None else self.use_effective_samples_2D)
-                and abs(corr) < 0.999
-                and getattr(parx, "N_eff_kde_width", None)
-                and getattr(pary, "N_eff_kde_width", None)
-            ):
-                # Pairs of samples only contribute if close in both parameters, so N_eff can be larger than in 1D.
-                # Only depends weakly on kernel width, so good enough to use 1D widths with scaling to 2D.
-                N_eff = self.getEffectiveSamplesGaussianKDE_2d(
-                    paramx,
-                    paramy,
-                    h=N_eff ** (1.0 / 5 - 1.0 / 6),
-                    maxoff=max(parx.N_eff_kde_maxoff, pary.N_eff_kde_maxoff),
-                    scales=(parx.N_eff_kde_width, pary.N_eff_kde_width),
-                )
+            N_eff = self._get2DNeff(parx, pary, paramx, paramy, corr, use_2D_Neff)
 
         logging.debug("%s %s AutoBandwidth2D: N_eff=%s, corr=%s", parx.name, pary.name, N_eff, corr)
         has_limits = parx.has_limits or pary.has_limits
@@ -1695,6 +1701,7 @@ class MCSamples(Chains):
                - **smooth_scale_1D**
                - **boundary_correction_order**
                - **mult_bias_correction_order**
+               - **boundary_gaussian_shrinkage**
                - **fine_bins**
                - **num_bins**
         :return: A :class:`~.densities.Density1D` instance
@@ -1732,9 +1739,10 @@ class MCSamples(Chains):
             # Set smoothing bandwidth automatically.
             # For the moment treat periodic and non-periodic the same, similar error to using DCT for distributions
             # with non-zero gradient at boundary
-            bandwidth = self.getAutoBandwidth1D(bins, par, j, mult_bias_correction_order, boundary_correction_order) * (
-                binmax - binmin
-            )
+            N_eff = self._get1DNeff(par, j)
+            bandwidth = self.getAutoBandwidth1D(
+                bins, par, j, mult_bias_correction_order, boundary_correction_order, N_eff
+            ) * (binmax - binmin)
             # for low sample numbers with big tails (e.g. from nested), prevent making too wide
             bandwidth = min(bandwidth, paramrange / 4)
             smooth_1D = bandwidth * abs(smooth_scale_1D) / fine_width
@@ -1756,6 +1764,14 @@ class MCSamples(Chains):
         P, rawbins, convolve = self._smooth1DBins(
             bins, par, smooth_1D, boundary_correction_order, mult_bias_correction_order
         )
+        if (
+            smooth_scale_1D <= 0
+            and kwargs.get("boundary_gaussian_shrinkage", self.boundary_gaussian_shrinkage)
+            and boundary_correction_order == 1
+            and par.has_limits
+            and not par.periodic
+        ):
+            P = self._shrinkToGaussian1D(P, bins, par, smooth_1D, N_eff, mult_bias_correction_order)
         fine_x = np.linspace(binmin, binmax, fine_bins)
         density1D = Density1D(fine_x, P=P, view_ranges=[par.range_min, par.range_max])
 
@@ -1778,6 +1794,23 @@ class MCSamples(Chains):
             density1D.likes = None
 
         return density1D
+
+    def _shrinkToGaussian1D(self, P, bins, par, smooth_1D, N_eff, mult_bias_correction_order):
+        # Reduce noise near hard boundaries by combining with estimate using multiplicative correction to a truncated
+        # Gaussian fit. The fit accounts for the gradient and curvature so there is no need for linear correction
+        # (which is noisy near the boundary), and it is smooth so can also use a wider kernel.
+        ratio = 1.5
+        widths = self._getEdgeWeights(par, bins.size)
+        try:
+            fit = kde.fit_truncated_gaussian(bins, widths)
+            model = fit * self._smooth1DBins(bins / fit, par, min(ratio * smooth_1D, bins.size // 2), 0, 0)[0]
+            interior, edge = kde.boundary_difference_variance_factors(mult_bias_correction_order, 1, ratio)
+            edge_density = (P[0] * par.has_limits_bot + P[-1] * par.has_limits_top) / np.sum(P * widths)
+            variance = (interior / smooth_1D + edge * edge_density) / N_eff
+            return kde.shrink_to_model(P, model, widths, variance)
+        except kde.KDEError as e:
+            logging.debug("Not using truncated Gaussian for %s: %s", par.name, e)
+            return P
 
     @staticmethod
     def _smooth1DBins(bins, par, smooth_1D, boundary_correction_order, mult_bias_correction_order):
@@ -2026,6 +2059,36 @@ class MCSamples(Chains):
 
         return bins2D, bin2Dlikes, bool_mask
 
+    def _shrinkToGaussian2D(
+        self, P, histbins, parx, pary, rx, ry, corr, N_eff, mult_bias_correction_order, mask_function, grid, bool_mask
+    ):
+        # 2D version of _shrinkToGaussian1D
+        ratio = 1.5
+        widths = np.outer(self._getEdgeWeights(pary, P.shape[0]), self._getEdgeWeights(parx, P.shape[1]))
+        if bool_mask is not None:
+            widths[bool_mask] = 0
+        try:
+            fit = kde.fit_truncated_gaussian(histbins, widths)
+            model = (
+                fit
+                * self._smooth2DBins(
+                    histbins / fit, parx, pary, ratio * rx, ratio * ry, corr, 0, 0, mask_function, grid
+                )[0]
+            )
+            interior, edge = kde.boundary_difference_variance_factors(mult_bias_correction_order, 2, ratio)
+            # marginalized density at each edge, in units of the kernel width
+            # (neglecting any edges from mask_function, so giving a lower limit on the expected noise)
+            margex, margey = np.sum(P * widths, axis=0), np.sum(P * widths, axis=1)
+            edge_density = 2 * (
+                rx * (margex[0] * parx.has_limits_bot + margex[-1] * parx.has_limits_top)
+                + ry * (margey[0] * pary.has_limits_bot + margey[-1] * pary.has_limits_top)
+            )
+            variance = (interior + edge * edge_density / np.sum(margex)) / (N_eff * rx * ry * np.sqrt(1 - corr**2))
+            return kde.shrink_to_model(P, model, widths, variance)
+        except kde.KDEError as e:
+            logging.debug("Not using truncated Gaussian for %s, %s: %s", parx.name, pary.name, e)
+            return P
+
     def _getScaleForParam(self, par):
         # Also ensures that the 1D limits are initialized
         density = self.get1DDensity(par)
@@ -2087,6 +2150,7 @@ class MCSamples(Chains):
             - **fine_bins_2D**
             - **boundary_correction_order**
             - **mult_bias_correction_order**
+            - **boundary_gaussian_shrinkage**
             - **smooth_scale_2D**
         :return: a :class:`~.densities.Density2D` instance
         """
@@ -2145,6 +2209,7 @@ class MCSamples(Chains):
 
         # smooth_x and smooth_y should be in rotated bin units
         if smooth_scale_2D < 0:
+            N_eff = self._get2DNeff(parx, pary, j, j2, actual_corr)
             rx, ry, corr = self.getAutoBandwidth2D(
                 histbins,
                 parx,
@@ -2155,6 +2220,7 @@ class MCSamples(Chains):
                 xbinmax - xbinmin,
                 ybinmax - ybinmin,
                 base_fine_bins_2D,
+                N_eff=N_eff,
                 mult_bias_correction_order=mult_bias_correction_order,
                 boundary_correction_order=boundary_correction_order,
                 mask_function=mask_function,
@@ -2190,6 +2256,27 @@ class MCSamples(Chains):
             (xbinmin, ybinmin, finewidthx, finewidthy),
             finebinlikes if meanlikes else None,
         )
+        if (
+            smooth_scale_2D < 0
+            and kwargs.get("boundary_gaussian_shrinkage", self.boundary_gaussian_shrinkage)
+            and boundary_correction_order == 1
+            and (parx.has_limits or pary.has_limits or mask_function)
+            and not (parx.periodic or pary.periodic)
+        ):
+            bins2D = self._shrinkToGaussian2D(
+                bins2D,
+                histbins,
+                parx,
+                pary,
+                rx,
+                ry,
+                corr,
+                N_eff,
+                mult_bias_correction_order,
+                mask_function,
+                (xbinmin, ybinmin, finewidthx, finewidthy),
+                bool_mask,
+            )
 
         x = np.linspace(xbinmin, xbinmax, xsize)
         y = np.linspace(ybinmin, ybinmax, ysize)
