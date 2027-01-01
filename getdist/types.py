@@ -109,14 +109,15 @@ class NumberFormatter:
 
     # noinspection PyUnboundLocalVariable
     def namesigFigs(self, value, limplus, limminus, wantSign=True, sci=False):
-        frac = limplus / (abs(value) + limplus)
+        size = abs(value)
+        frac = limplus / (size + limplus)
         sf = self.sig_figs
-        if frac > 0.1 and 100 > value >= 20:
+        if frac > 0.1 and 100 > size >= 20:
             sf = 2
-        elif frac > 0.01 and value < 1000:
+        elif frac > 0.01 and size < 1000:
             sf = 3
         err_sf = self.err_sf
-        if value >= 20 and frac > 0.1 and limplus >= 2:
+        if size >= 20 and frac > 0.1 and limplus >= 2:
             err_sf = 1
         # First, call without knowing sig figs, to get the exponent
         if sci and (exponent := self.formatNumber(max(abs(value - limminus), abs(value + limplus)), sci=True)[1]):
