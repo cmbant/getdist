@@ -316,6 +316,9 @@ class InterfaceTest(unittest.TestCase):
         samples = MCSamples(samples=np.random.default_rng(5).normal(size=(500, 2)), names=["a", "b"])
         text = ResultTable(1, samples, numFormatter=NumberFormatter(err_sf=5)).tableTex()
         self.assertNotEqual(text, ResultTable(1, samples).tableTex())
+        for mean, err in [(1234, 15), (85, 12.3)]:
+            res, plus, minus = NumberFormatter().namesigFigs(mean, err, err, wantSign=False)
+            self.assertEqual(NumberFormatter().namesigFigs(-mean, err, err, wantSign=False), ("-" + res, plus, minus))
         with tempfile.TemporaryDirectory() as tmp:
             filename = os.path.join(tmp, "test.minimum")
             with open(filename, "w", encoding="utf-8") as f:
