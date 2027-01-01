@@ -312,6 +312,16 @@ class InterfaceTest(unittest.TestCase):
         self.assertEqual(get_sampler_temperature(info), 1)
         self.assertEqual(get_sampler_temperature({**info, "post": None}), 2)
 
+    def test_asymmetric_limits_exponent(self):
+        # the exponent comes from the limit furthest from zero, so is the same when the sign of a parameter is flipped
+        for mean, upper, lower in [(1.13e-6, 7.4e-6, 9.7e-6), (9.3e-5, 2e-5, 3e-5)]:
+            res, plus, minus, exponent = NumberFormatter().namesigFigs(mean, upper, -lower, sci=True)
+            self.assertEqual(
+                NumberFormatter().namesigFigs(-mean, lower, -upper, sci=True),
+                ("-" + res, minus.replace("-", "+"), plus.replace("+", "-"), exponent),
+            )
+        self.assertEqual(NumberFormatter().namesigFigs(1.13e-6, 7.4e-6, -9.7e-6, sci=True), ("1.1", "+7.4", "-9.7", -6))
+
     def test_tables(self):
         samples = MCSamples(samples=np.random.default_rng(5).normal(size=(500, 2)), names=["a", "b"])
         text = ResultTable(1, samples, numFormatter=NumberFormatter(err_sf=5)).tableTex()

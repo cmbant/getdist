@@ -119,8 +119,8 @@ class NumberFormatter:
         err_sf = self.err_sf
         if size >= 20 and frac > 0.1 and limplus >= 2:
             err_sf = 1
-        # First, call without knowing sig figs, to get the exponent
-        if sci and (exponent := self.formatNumber(max(abs(value - limminus), abs(value + limplus)), sci=True)[1]):
+        # First, call without knowing sig figs, to get the exponent (limminus can be a signed difference or a size)
+        if sci and (exponent := self.formatNumber(max(abs(value - abs(limminus)), abs(value + limplus)), sci=True)[1]):
             value, limplus, limminus = (
                 decimal.getcontext().multiply(float_to_decimal(lim), float_to_decimal(10.0**-exponent))
                 for lim in [value, limplus, limminus]
