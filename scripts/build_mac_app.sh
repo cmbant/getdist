@@ -65,11 +65,9 @@ python "$SCRIPT_DIR/build_mac_app.py" --output-dir "$OUTPUT_DIR" --project-dir "
 
 # Create DMG if the app was built successfully
 if [ -d "$OUTPUT_DIR/$APP_NAME" ]; then
-    # Create entitlements file for hardened runtime if it doesn't exist
-    ENTITLEMENTS_PATH="$REPO_ROOT/entitlements.plist"
-    if [ ! -f "$ENTITLEMENTS_PATH" ]; then
-        echo "Creating entitlements file..."
-        cat > "$ENTITLEMENTS_PATH" << EOF
+    # Create entitlements file for hardened runtime
+    ENTITLEMENTS_PATH=$(mktemp)
+    cat > "$ENTITLEMENTS_PATH" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -87,7 +85,6 @@ if [ -d "$OUTPUT_DIR/$APP_NAME" ]; then
 </dict>
 </plist>
 EOF
-    fi
 
     # Check if we have a Developer ID certificate for signing
     if command -v codesign &> /dev/null && codesign -v &> /dev/null; then
@@ -171,8 +168,8 @@ EOF
     # Create a temporary directory for the DMG contents
     mkdir -p "$OUTPUT_DIR/dmg"
 
-    # Copy the app bundle to the temporary directory
-    cp -r "$OUTPUT_DIR/$APP_NAME" "$OUTPUT_DIR/dmg/"
+    # Copy the app bundle to the temporary directory (cp -r would replace symbolic links with copies)
+    ditto "$OUTPUT_DIR/$APP_NAME" "$OUTPUT_DIR/dmg/$APP_NAME"
 
     # Create a symlink to the Applications folder
     ln -s /Applications "$OUTPUT_DIR/dmg/"
@@ -187,7 +184,7 @@ EOF
     fi
 
     # Clean up
-    rm -rf "$OUTPUT_DIR/dmg"
+    rm -rf "$OUTPUT_DIR/dmg" "$ENTITLEMENTS_PATH"
 
     echo "DMG created at $OUTPUT_DIR/$DMG_NAME"
 else

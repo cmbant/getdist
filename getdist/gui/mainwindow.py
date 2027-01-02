@@ -2,7 +2,7 @@ import copy
 import logging
 import os
 
-os.environ["MPLBACKEND"] = "Qt5Agg"
+os.environ["MPLBACKEND"] = "QtAgg"
 # os.environ["QT_QPA_PLATFORM"] = "windows:darkmode=0"  # Force light mode
 
 import signal
@@ -36,7 +36,7 @@ import matplotlib.pyplot as plt
 import PySide6 as PySide
 from matplotlib.backends.backend_qt import NavigationToolbar2QT as QNavigationToolbar
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
-from PySide6.QtCore import SIGNAL, QCoreApplication, QPoint, QSettings, QSize, Qt
+from PySide6.QtCore import SIGNAL, QCoreApplication, QPoint, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QFont, QIcon, QImage, QKeySequence, QPixmap, QShortcut, QTextOption
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -74,9 +74,6 @@ from getdist.chain_grid import ChainDirGrid, file_root_to_root, get_chain_root_f
 from getdist.gui.plot_settings import parse_plot_settings
 from getdist.gui.syntax_highlight import PythonHighlighter
 from getdist.mcsamples import ParamError, SettingError
-
-# works with or without this:
-# QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
 
 try:
     # If cosmomc is configured
@@ -2427,6 +2424,11 @@ def run_gui():
     parser.add_argument("--ini", help="Path to .ini file", default=None)
     parser.add_argument("--plot_scale", help="fudge scaling for preview window", type=float, default=1)
 
+    parser.add_argument(
+        "--check_start",
+        metavar="FILE",
+        help="write version to FILE once the GUI is running, then exit (to test builds)",
+    )
     parser.add_argument("-V", "--version", action="version", version="%(prog)s " + getdist.__version__)
     args = parser.parse_args()
 
@@ -2451,6 +2453,17 @@ def run_gui():
 
     mainWin.show()
     mainWin.raise_()
+
+    if args.check_start:
+
+        def started():
+            with open(args.check_start, "w", encoding="utf-8") as f:
+                f.write(getdist.__version__)
+            app.exit()  # does not close the window, so settings are not saved
+
+        # only called once the event loop is running
+        QTimer.singleShot(0, started)
+
     sys.exit(app.exec())
 
 

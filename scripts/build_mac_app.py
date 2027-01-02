@@ -46,9 +46,9 @@ def setup_project_environment(project_dir):
             print(f"Removing existing environment at {project_dir}")
             shutil.rmtree(project_dir)
 
-        # Create virtual environment with uv
+        # Create virtual environment with uv using the invoking Python interpreter
         print("Creating new virtual environment")
-        subprocess.check_call(["uv", "venv", project_dir])
+        subprocess.check_call(["uv", "venv", "--python", sys.executable, project_dir])
 
         # Install packages directly with uv pip
         print("Installing PyInstaller and PySide6")
@@ -68,6 +68,24 @@ def setup_project_environment(project_dir):
         sys.exit(1)
 
     return {"venv_dir": project_dir}
+
+
+def get_min_macos_version(python_path):
+    """Get the oldest macOS version supported by the installed Qt, which varies with the PySide6 version"""
+    qt_lib_dir = subprocess.check_output(
+        [
+            python_path,
+            "-c",
+            "from PySide6.QtCore import QLibraryInfo; print(QLibraryInfo.path(QLibraryInfo.LibraryPath.LibrariesPath))",
+        ],
+        text=True,
+    ).strip()
+    qt_core = os.path.join(qt_lib_dir, "QtCore.framework", "Versions", "A", "QtCore")
+    load_commands = subprocess.check_output(["otool", "-arch", platform.machine(), "-l", qt_core], text=True)
+    match = re.search(r"^ *minos ([0-9.]+)$", load_commands, re.MULTILINE)
+    if match:
+        return match.group(1)
+    raise RuntimeError("Unable to find the macOS version required by Qt.")
 
 
 def build_mac_app(output_dir, version, env_info):
@@ -113,6 +131,9 @@ def build_mac_app(output_dir, version, env_info):
     # Set target_arch based on the current architecture
     target_arch_value = "'arm64'" if is_arm else "'x86_64'"
 
+    min_macos = get_min_macos_version(os.path.join(env_info["venv_dir"], "bin", "python"))
+    print(f"Minimum macOS version: {min_macos}")
+
     # Create PyInstaller spec file
     spec_content = f"""# -*- mode: python ; coding: utf-8 -*-
 
@@ -136,7 +157,6 @@ a = Analysis(
         'getdist.gui',
         'getdist.styles',
         'scipy.special.cython_special',
-        'matplotlib.backends.backend_qt5agg',
         'matplotlib.backends.backend_qtagg',
     ],
     hookspath=[],
@@ -195,7 +215,7 @@ app = BUNDLE(
         'NSHighResolutionCapable': True,
         'NSPrincipalClass': 'NSApplication',
         'NSAppleScriptEnabled': False,
-        'LSMinimumSystemVersion': '10.13.0',
+        'LSMinimumSystemVersion': '{min_macos}',
         'LSApplicationCategoryType': 'public.app-category.developer-tools',
         'LSArchitecturePriority': ['arm64', 'x86_64'] if {is_arm} else ['x86_64'],
     }},
@@ -257,12 +277,9 @@ app = BUNDLE(
     script_dir = os.path.dirname(os.path.abspath(__file__))
     fix_script = os.path.join(script_dir, "fix_qt_frameworks.sh")
 
-    # Make the script executable
-    os.chmod(fix_script, 0o755)
-
     # Run the script
     try:
-        subprocess.check_call([fix_script, app_path])
+        subprocess.check_call(["bash", fix_script, app_path])
         print("Qt frameworks fixed successfully")
     except subprocess.CalledProcessError as e:
         print(f"Warning: Failed to fix Qt frameworks: {e}")

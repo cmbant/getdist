@@ -107,7 +107,6 @@ hiddenimports = [
     'getdist.gui',
     'getdist.styles',
     'scipy.special.cython_special',
-    'matplotlib.backends.backend_qt5agg',
     'matplotlib.backends.backend_qtagg',
 ]
 hiddenimports += collect_submodules('multiprocessing')

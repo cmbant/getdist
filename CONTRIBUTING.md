@@ -107,7 +107,13 @@ python -m pytest getdist/tests/getdist_test.py
 
 # Run the basic unit test (legacy method)
 python -m unittest getdist.tests.getdist_test
+
+# Run the Qt GUI tests (needs PySide6, no windows are shown)
+python -m unittest getdist.tests.test_gui
 ```
+
+To check that a GUI app built with `scripts/build_mac_app.sh` or `scripts/build_windows_app.bat` starts, use
+`python scripts/test_gui_app.py "dist/GetDist GUI.app"` (Mac) or `python scripts/test_gui_app.py dist/GetDistGUI` (Windows).
 
 ### VS Code Integration
 

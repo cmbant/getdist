@@ -55,7 +55,12 @@ xcrun notarytool submit "$ZIP_PATH" \
   --key "$PRIVATE_KEY_PATH" \
   --key-id "$APP_STORE_CONNECT_API_KEY" \
   --issuer "$APP_STORE_CONNECT_API_ISSUER" \
-  --wait > "$NOTARIZATION_OUTPUT" 2>&1
+  --wait > "$NOTARIZATION_OUTPUT" 2>&1 || {
+    echo "Error: notarization submission failed:"
+    cat "$NOTARIZATION_OUTPUT"
+    rm -rf "$PRIVATE_KEY_DIR"
+    exit 1
+}
 
 # Display the full output
 echo "Notarization output:"

@@ -60,6 +60,15 @@ jobs:
         run: |
           python -m unittest getdist.tests.test_arviz_wrapper
 
+      - name: Run GUI tests
+        if: matrix.python-version == '3.15'
+        run: |
+          # system libraries needed by Qt, even without a display
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
+          pip install ".[GUI]"
+          python -m unittest getdist.tests.test_gui
+
   other-platforms:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: ${{ matrix.os }}
@@ -90,6 +99,11 @@ jobs:
         run: |
           getdist --help
           python -m unittest getdist.tests.getdist_test getdist.tests.test_regressions getdist.tests.test_plot_regressions
+
+      - name: Run GUI tests
+        run: |
+          pip install ".[GUI]"
+          python -m unittest getdist.tests.test_gui
 
   deploy:
     needs: [build, other-platforms]
