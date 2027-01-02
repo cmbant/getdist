@@ -11,9 +11,7 @@ def txformat(color, style=""):
 
     if isinstance(color, str):
         # Handle named colors (fallback)
-        _color = QColor()
-        _color.setNamedColor(color)
-        _format.setForeground(_color)
+        _format.setForeground(QColor(color))
     else:
         # Assume color is a QColor or palette role
         _format.setForeground(color)
